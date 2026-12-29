@@ -66,13 +66,56 @@ jobs:
         run: python3 hack/operator-upgrade-e2e/pair_worker.py
 
       - name: Qualify source
+        id: source
         run: python3 hack/operator-upgrade-e2e/release_pair.py before
 
       - name: Upgrade operator to v0.32.0
         run: python3 hack/operator-upgrade-e2e/release_pair.py upgrade
 
       - name: Qualify target
+        id: target
         run: python3 hack/operator-upgrade-e2e/release_pair.py after
+
+      - name: Diagnose failed qualification routes
+        if: failure() && (steps.source.outcome == 'failure' || steps.target.outcome == 'failure')
+        timeout-minutes: 2
+        env:
+          PHASE: ${{ steps.source.outcome == 'failure' && 'before' || 'after' }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from ipaddress import ip_address, ip_network
+          sys.path[:0] = ["hack/agent/e2e-kind", "hack/operator-upgrade-e2e"]
+          import release_pair as pair
+          import e2e
+
+          phase = os.environ["PHASE"]
+          def pod_ip(role, pool):
+              pod = pair.get(f"pod/{role}-{phase}", "-n", "default")
+              ip = ip_address(pod["status"]["podIP"])
+              pair.require(ip in ip_network(pool), f"unexpected {role} address")
+              return str(ip)
+
+          try:
+              pair.check_vm_network(os.environ["VM_NAME"])
+              print("VM managed routes and gateway peer present")
+          except RuntimeError as exc:
+              print(str(exc))
+
+          server = pod_ip("server", pair.CONTROL_POOL)
+          client = pod_ip("client", pair.VM_POOL)
+          for label, prefix, pod, host in [
+              ("control", ["docker", "exec", pair.CONTROL], client, pair.VM_IP),
+              ("worker", ["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], server, pair.CONTROL_IP),
+          ]:
+              for command in (["ip", "-4", "route", "get", pod],
+                              ["ip", "-4", "route", "get", host],
+                              ["sysctl", "-n", "net.ipv4.ip_forward"]):
+                  try:
+                      print(label, *command, "=>", pair.run(*prefix, *command, timeout=10))
+                  except RuntimeError:
+                      print(label, *command, "unavailable")
+          PY
 
       - name: Collect status only, without logs or configuration
         if: always() && steps.setup.outcome != 'skipped'

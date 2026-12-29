@@ -1,0 +1,99 @@
+name: Operator release pair (v0.30.0 to v0.32.0)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      KIND_CLUSTER_NAME: operator-pair
+      VM_NAME: operator-pair-worker
+      VM_SUBNET: "192.168.100"
+      VM_IP: "192.168.100.10"
+      HOST_BASE_OS: ubuntu2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare dedicated kubeconfig and released CLIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          {
+            echo "KUBECONFIG=$RUNNER_TEMP/operator-pair.kubeconfig"
+            echo "E2E_KUBECONFIG=$RUNNER_TEMP/operator-pair.kubeconfig"
+            echo "VM_DIR=$RUNNER_TEMP/operator-pair-vm"
+          } >> "$GITHUB_ENV"
+          archive=kubectl-unbounded-linux-amd64.tar.gz
+          for tag in v0.30.0 v0.32.0; do
+            mkdir "$RUNNER_TEMP/$tag"
+            cd "$RUNNER_TEMP/$tag"
+            for asset in "$archive" checksums.txt; do
+              curl -fsSL --retry 3 --max-time 120 -o "$asset" \
+                "https://github.com/Azure/unbounded/releases/download/$tag/$asset"
+            done
+            awk -v name="$archive" '$2 == name {print}' checksums.txt | sha256sum --strict -c -
+            tar -xzf "$archive" kubectl-unbounded
+            test -x kubectl-unbounded
+          done
+
+      - name: Create kind and Ubuntu worker VM
+        id: setup
+        uses: ./.github/actions/agent-e2e-kind-control-plane
+        with:
+          cluster-name: ${{ env.KIND_CLUSTER_NAME }}
+          vm-subnet: ${{ env.VM_SUBNET }}
+          kind-version: v0.31.0
+          node-image: kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+
+      - name: Verify live QEMU KVM acceleration
+        run: |
+          pid=$(cat "$VM_DIR/$VM_NAME.pid")
+          test -n "$(find "/proc/$pid/fd" -lname 'anon_inode:*kvm-vm*' -print -quit)"
+
+      - name: Install v0.30.0 and initialize Sites
+        run: python3 hack/operator-upgrade-e2e/release_pair.py install
+
+      - name: Join Ubuntu worker with the v0.30.0 agent
+        timeout-minutes: 35
+        run: python3 hack/operator-upgrade-e2e/pair_worker.py
+
+      - name: Qualify source
+        run: python3 hack/operator-upgrade-e2e/release_pair.py before
+
+      - name: Upgrade operator to v0.32.0
+        run: python3 hack/operator-upgrade-e2e/release_pair.py upgrade
+
+      - name: Qualify target
+        run: python3 hack/operator-upgrade-e2e/release_pair.py after
+
+      - name: Collect status only, without logs or configuration
+        if: always() && steps.setup.outcome != 'skipped'
+        timeout-minutes: 2
+        run: |
+          {
+            kubectl --request-timeout=10s get nodes || true
+            kubectl --request-timeout=10s get deployments,daemonsets,pods -A || true
+          } > "$RUNNER_TEMP/operator-pair-status.txt" 2>/dev/null
+
+      - name: Tear down VM, bridge and kind
+        if: always() && steps.setup.outcome != 'skipped'
+        timeout-minutes: 5
+        run: |
+          trap 'rm -f "$RUNNER_TEMP/operator-pair.kubeconfig"' EXIT
+          python3 hack/agent/e2e-kind/e2e.py cleanup
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: operator-pair-status
+          path: ${{ runner.temp }}/operator-pair-status.txt
+          if-no-files-found: ignore
+          retention-days: 7

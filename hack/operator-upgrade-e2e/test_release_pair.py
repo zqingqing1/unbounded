@@ -1,0 +1,156 @@
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+import unittest
+from unittest.mock import patch
+
+import release_pair as pair
+
+
+def node(name, ip, site, pool):
+    labels = {"unbounded-cloud.io/site": site}
+    if site == "cluster":
+        labels["node-role.kubernetes.io/control-plane"] = ""
+        labels["unbounded-cloud.io/unbounded-net-gateway"] = "true"
+    return {
+        "metadata": {"name": name, "labels": labels, "uid": name + "-uid"},
+        "spec": {"podCIDR": pool},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                   "nodeInfo": {"kubeletVersion": "v1.35.2"},
+                   "addresses": [{"type": "InternalIP", "address": ip}]},
+    }
+
+
+class QualificationTest(unittest.TestCase):
+    def setUp(self):
+        self.cp = node("operator-pair-control-plane", "192.168.100.2", "cluster", "10.244.0.0/24")
+        self.vm = node("agent-e2e", "192.168.100.10", "default", "10.244.1.0/24")
+        self.sites = {"default": "site-a", "cluster": "site-b"}
+
+    def test_requires_single_real_ready_worker(self):
+        containers = {"operator-pair-control-plane"}
+        self.assertEqual(pair.worker([self.cp, self.vm], containers), "agent-e2e")
+        for nodes, kinds in [([self.cp], containers), ([self.cp, self.vm, self.vm], containers),
+                             ([self.cp, self.vm], containers | {"agent-e2e"})]:
+            with self.assertRaises(RuntimeError):
+                pair.worker(nodes, kinds)
+        self.vm["status"]["conditions"] = []
+        with self.assertRaises(RuntimeError):
+            pair.worker([self.cp, self.vm], containers)
+
+    def test_cluster_site_has_a_gateway_for_both_site_assignments(self):
+        del self.cp["metadata"]["labels"]["unbounded-cloud.io/unbounded-net-gateway"]
+        with self.assertRaises(RuntimeError):
+            pair.worker([self.cp, self.vm], {"operator-pair-control-plane"})
+
+    def test_install_uses_private_bridge_gateway_without_external_ip_or_replacing_kindnet(self):
+        with (patch.object(pair, "get", return_value={"items": [self.cp]}),
+              patch.object(pair, "sites"), patch.object(pair, "run") as run):
+            pair.install("cli", "config")
+        commands = [call.args for call in run.call_args_list]
+        init = next(cmd for cmd in commands if cmd[:3] == ("cli", "site", "init"))
+        self.assertIn("--manage-cni-plugin=false", init)
+        patches = [cmd for cmd in commands[commands.index(init) + 1:]
+                   if cmd[:3] == ("kubectl", "patch", "gatewaypools.net.unbounded-cloud.io/gw-main")]
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(json.loads(patches[0][-1]), {"spec": {"type": "Internal"}})
+
+    def test_identity_survives_upgrade_not_replacement(self):
+        before = pair.identity(self.sites, [self.cp, self.vm])
+        pair.check_identity(before, pair.identity(self.sites, [self.cp, self.vm]))
+        with self.assertRaises(RuntimeError):
+            pair.check_identity(before, pair.identity(dict(self.sites, default="new"), [self.cp, self.vm]))
+        self.vm["metadata"]["uid"] = "new"
+        with self.assertRaises(RuntimeError):
+            pair.check_identity(before, pair.identity(self.sites, [self.cp, self.vm]))
+
+    def test_rejects_wrong_worker_ip_and_incorrect_control_plane_site(self):
+        for node_obj, key, value in [(self.vm["status"]["addresses"][0], "address", "192.168.100.11"),
+                                     (self.cp["metadata"]["labels"], "unbounded-cloud.io/site", "default")]:
+            with patch.dict(node_obj, {key: value}), self.assertRaises(RuntimeError):
+                pair.worker([self.cp, self.vm], {"operator-pair-control-plane"})
+
+    def test_old_or_incomplete_deployment_cannot_pass(self):
+        template = {"containers": [{"name": "controller", "image": "ghcr.io/azure/unbounded-operator:v0.32.0"}]}
+        deployment = {"metadata": {"generation": 3, "name": "unbounded-operator"},
+                      "spec": {"template": {"spec": template}, "replicas": 2},
+                      "status": {"observedGeneration": 3, "replicas": 2, "updatedReplicas": 2,
+                                 "availableReplicas": 2, "readyReplicas": 2}}
+        pair.rollout(deployment, "v0.32.0")
+        with self.assertRaises(RuntimeError):
+            pair.rollout(deployment, "v0.30.0")
+        for key, bad in (("observedGeneration", 2), ("updatedReplicas", 1), ("replicas", 3),
+                         ("availableReplicas", 1), ("readyReplicas", 1)):
+            with self.assertRaises(RuntimeError):
+                pair.rollout(dict(deployment, status={**deployment["status"], key: bad}), "v0.32.0")
+
+    def test_net_node_requires_ready_owned_worker_pod(self):
+        spec = {"containers": [{"name": "node", "image": "ghcr.io/azure/unbounded-net-node:v0.32.0"}]}
+        ds = {"metadata": {"generation": 1, "uid": "ds", "name": "unbounded-net-node"},
+              "spec": {"template": {"spec": spec}},
+              "status": {"observedGeneration": 1, "desiredNumberScheduled": 2,
+                         "updatedNumberScheduled": 2, "numberReady": 2, "numberAvailable": 2,
+                         "currentNumberScheduled": 2}}
+        pod = {"metadata": {"ownerReferences": [{"uid": "ds", "controller": True}]},
+               "spec": dict(spec, nodeName="agent-e2e"),
+               "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        pair.rollout(ds, "v0.32.0", "agent-e2e", [pod])
+        for bad in [dict(pod, metadata={}), dict(pod, status={}),
+                    dict(pod, spec=dict(spec, nodeName="operator-pair-control-plane"))]:
+            with self.assertRaises(RuntimeError):
+                pair.rollout(ds, "v0.32.0", "agent-e2e", [bad])
+        ds["status"]["updatedNumberScheduled"] = 1
+        with self.assertRaises(RuntimeError):
+            pair.rollout(ds, "v0.32.0", "agent-e2e", [pod])
+
+    def test_both_phases_require_vm_agent_gateway_and_installed_routes_even_with_working_dns_http(self):
+        peer = {"name": "operator-pair-control-plane", "peerType": "gateway",
+                "siteName": "cluster", "tunnel": {"interface": "wg51820"}}
+        status = {"nodeInfo": {"name": "agent-e2e", "siteName": "default"},
+                  "peers": [peer], "routingTable": {"managedRouteCount": 1}}
+
+        def get(resource, *args):
+            if resource == "service/kubernetes":
+                return {"spec": {"clusterIP": "10.96.0.1"}}
+            server = resource.startswith("pod/server-")
+            return {"metadata": {}, "spec": {"nodeName": pair.CONTROL if server else "agent-e2e"},
+                    "status": {"podIP": "10.244.0.9" if server else "10.244.1.9",
+                               "conditions": [{"type": "Ready", "status": "True"}]}}
+
+        for phase in ("before", "after"):
+            def run(*args, **kwargs):
+                self.assertIn("http://192.168.100.10:9998/status/json", args)
+                return json.dumps(data)
+
+            for changes in ({}, {"peers": None}, {"peers": [dict(peer, name="other")]},
+                            {"peers": [dict(peer, healthCheck={"enabled": True, "status": "down"})]},
+                            {"nodeInfo": {"name": "other", "siteName": "default"}},
+                            {"routingTable": {}}, {"routingTable": {"managedRouteCount": 0}}):
+                data = {**status, **changes}
+                with (self.subTest(phase=phase, changes=changes), patch.object(pair, "run", run),
+                      patch.object(pair, "get", get), patch.object(pair, "wait", lambda check, seconds: check()),
+                      patch.object(pair, "kubectl", side_effect=[""] * 4 + ["Address: 10.96.0.1", phase])):
+                    if changes:
+                        with self.assertRaises(RuntimeError):
+                            pair.workloads(phase, "agent-e2e")
+                    else:
+                        pair.workloads(phase, "agent-e2e")
+
+    def test_probe_requires_dns_and_expected_remote_response(self):
+        with patch.object(pair, "kubectl", side_effect=["Address: 10.96.0.1\n", "before\n"]):
+            pair.probe("before", "10.244.0.9", "10.96.0.1")
+
+        for replies in [["NXDOMAIN", "before"], ["Address: 10.96.0.1\n", "wrong"],
+                        ["Address: 10.96.0.1\n", RuntimeError("connection failed")]]:
+            with patch.object(pair, "kubectl", side_effect=replies), self.assertRaises(RuntimeError):
+                pair.probe("before", "10.244.0.9", "10.96.0.1")
+
+    def test_refuses_host_network_or_host_ip_even_if_pod_is_ready(self):
+        for host_network, pod_ip in [(True, "10.244.0.3"), (False, "192.168.100.2")]:
+            pod = {"metadata": {}, "spec": {"nodeName": "operator-pair-control-plane",
+                                            "hostNetwork": host_network},
+                   "status": {"podIP": pod_ip, "conditions": [{"type": "Ready", "status": "True"}]}}
+            with (patch.object(pair, "kubectl"), patch.object(pair, "get", side_effect=[pod]),
+                  self.assertRaises(RuntimeError)):
+                pair.workloads("before", "agent-e2e")

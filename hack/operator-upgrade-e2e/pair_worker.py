@@ -1,0 +1,48 @@
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Join the existing Ubuntu VM without running the development controller suite."""
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from release_pair import CONTROL, SOURCE, VM_IP, require, run
+
+
+def bootstrap(cli, config, endpoint, ssh):
+    # The Docker IP is reachable from the VM and in the API certificate SANs.
+    # Render directly against it so the CLI verifies TLS before emitting a script.
+    with tempfile.TemporaryDirectory(dir=Path(config).parent) as folder:
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as copy:
+            copy.write(Path(config).read_bytes())
+        run("kubectl", "--kubeconfig", copy.name, "config", "set-cluster", "kind-operator-pair",
+            "--server", endpoint)
+        script = run(cli, "machine", "manual-bootstrap", "operator-pair-worker",
+                     "--kubeconfig", copy.name, "--site", "default", "--agent-version", SOURCE,
+                     "--node-ip", VM_IP, timeout=120)
+    require(script.startswith("#!/bin/bash\n") and f'"ApiServer": "{endpoint}"' in script,
+            "unexpected bootstrap script or API endpoint")
+    run(*ssh, "sudo -n bash -s", stdin=script + "\n", timeout=1200)
+
+
+def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent" / "e2e-kind"))
+    import e2e as harness
+
+    require(harness.KIND_CONTAINER == CONTROL and harness.VM_IP == VM_IP,
+            "expected operator-pair control plane and worker")
+    harness.pin_kubeconfig("configure-kind-kube-proxy")
+    harness.configure_kind_kube_proxy()
+    harness.wait_for_cloud_init()
+    bootstrap(Path(os.environ["RUNNER_TEMP"]) / SOURCE / "kubectl-unbounded",
+              os.environ["KUBECONFIG"], harness.kind_api_server_url(),
+              ["ssh", *harness.SSH_OPTS, "-o", "ServerAliveInterval=30", harness.SSH_TARGET])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None

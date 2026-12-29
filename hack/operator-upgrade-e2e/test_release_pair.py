@@ -130,21 +130,27 @@ class QualificationTest(unittest.TestCase):
                 data = {**status, **changes}
                 with (self.subTest(phase=phase, changes=changes), patch.object(pair, "run", run),
                       patch.object(pair, "get", get), patch.object(pair, "wait", lambda check, seconds: check()),
-                      patch.object(pair, "kubectl", side_effect=[""] * 4 + ["Address: 10.96.0.1", phase])):
+                      patch.object(pair, "kubectl", return_value="")):
                     if changes:
                         with self.assertRaises(RuntimeError):
                             pair.workloads(phase, "agent-e2e")
                     else:
                         pair.workloads(phase, "agent-e2e")
 
-    def test_probe_requires_dns_and_expected_remote_response(self):
-        with patch.object(pair, "kubectl", side_effect=["Address: 10.96.0.1\n", "before\n"]):
-            pair.probe("before", "10.244.0.9", "10.96.0.1")
-
-        for replies in [["NXDOMAIN", "before"], ["Address: 10.96.0.1\n", "wrong"],
-                        ["Address: 10.96.0.1\n", RuntimeError("connection failed")]]:
-            with patch.object(pair, "kubectl", side_effect=replies), self.assertRaises(RuntimeError):
-                pair.probe("before", "10.244.0.9", "10.96.0.1")
+    def test_client_checks_dns_and_http_without_api_server_exec(self):
+        import shutil
+        import subprocess
+        if not shutil.which("sh"):
+            self.skipTest("requires a POSIX shell")
+        command = pair.probe("before", "10.244.0.9", "10.96.0.1")
+        for answer, body, code in (("10.96.0.1", "before", 0), ("10.96.0.10", "before", 11),
+                                   ("NXDOMAIN", "before", 11), ("10.96.0.1", "after", 12)):
+            stubs = f"""
+nslookup() {{ test "$1" = kubernetes.default.svc.cluster.local && echo 'Address: {answer}'; }}
+wget() {{ test "$4" = http://10.244.0.9:8080/ && echo '{body}'; }}
+"""
+            result = subprocess.run([*command[:2], stubs + command[2], *command[3:]])
+            self.assertEqual(result.returncode, code)
 
     def test_refuses_host_network_or_host_ip_even_if_pod_is_ready(self):
         for host_network, pod_ip in [(True, "10.244.0.3"), (False, "192.168.100.2")]:

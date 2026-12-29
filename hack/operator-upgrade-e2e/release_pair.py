@@ -164,11 +164,14 @@ def check_vm_network(vm):
 
 
 def probe(phase, remote_ip, service_ip):
-    client = ("exec", "-n", "default", "client-" + phase, "--")
-    answer = kubectl(*client, "nslookup", "kubernetes.default.svc.cluster.local")
-    require(service_ip in answer.split(), "DNS did not resolve the Kubernetes Service")
-    body = kubectl(*client, "wget", "-T", "5", "-qO-", f"http://{remote_ip}:8080/")
-    require(body.strip() == phase, "unexpected response from control-plane Pod")
+    # Kubelet runs this locally; the API server need not stream exec to the VM.
+    return ["sh", "-c", """
+answer=$(nslookup kubernetes.default.svc.cluster.local) &&
+    printf '%s\\n' "$answer" | awk -v ip="$1" '$NF == ip { found=1 } END { exit !found }' ||
+    { echo DNS_FAILED; exit 11; }
+body=$(wget -T 5 -qO- "http://$2:8080/") && [ "$body" = "$3" ] ||
+    { echo HTTP_FAILED; exit 12; }
+""", "probe", service_ip, remote_ip, phase]
 
 
 def workloads(phase, vm):
@@ -182,9 +185,22 @@ def workloads(phase, vm):
                "spec": {"nodeName": node, "hostNetwork": False, "restartPolicy": "Never",
                         "automountServiceAccountToken": False,
                         "containers": [{"name": role, "image": "busybox:1.36.1", "command": command}]}}
+        if role == "client":
+            service_ip = get("service/kubernetes", "-n", "default")["spec"]["clusterIP"]
+            pod["spec"]["containers"][0]["readinessProbe"] = {
+                "exec": {"command": probe(phase, remote_ip, service_ip)},
+                "periodSeconds": 5, "timeoutSeconds": 15}
         kubectl("create", "-f", "-", stdin=json.dumps(pod))
-        kubectl("wait", "-n", "default", "--for=condition=Ready", "pod/" + name,
-                "--timeout=180s", timeout=190)
+        try:
+            kubectl("wait", "-n", "default", "--for=condition=Ready", "pod/" + name,
+                    "--timeout=180s", timeout=190)
+        except RuntimeError:
+            events = get("events", "-n", "default", "--field-selector", f"involvedObject.name={name}")
+            for event in events["items"]:
+                for marker in ("DNS_FAILED", "HTTP_FAILED"):
+                    if marker in event.get("message", ""):
+                        print(f"{name}: {marker}", flush=True)
+            raise
         live = get("pod/" + name, "-n", "default")
         pool = CONTROL_POOL if role == "server" else VM_POOL
         require(live["spec"]["nodeName"] == node and not live["spec"].get("hostNetwork")
@@ -192,8 +208,6 @@ def workloads(phase, vm):
                 f"invalid {role} placement, Pod IP or readiness")
         if role == "server":
             remote_ip = live["status"]["podIP"]
-    service_ip = get("service/kubernetes", "-n", "default")["spec"]["clusterIP"]
-    wait(lambda: probe(phase, remote_ip, service_ip), seconds=60)
     wait(lambda: check_vm_network(vm), seconds=600)
 
 

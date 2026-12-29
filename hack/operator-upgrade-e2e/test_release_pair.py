@@ -55,6 +55,12 @@ class QualificationTest(unittest.TestCase):
                    if cmd[:3] == ("kubectl", "patch", "gatewaypools.net.unbounded-cloud.io/gw-main")]
         self.assertEqual(len(patches), 1)
         self.assertEqual(json.loads(patches[0][-1]), {"spec": {"type": "Internal"}})
+        peerings = [json.loads(call.kwargs["stdin"]) for call in run.call_args_list
+                    if call.args[:2] == ("kubectl", "create") and "stdin" in call.kwargs]
+        self.assertEqual(len(peerings), 1)
+        self.assertEqual(peerings[0]["kind"], "SitePeering")
+        self.assertCountEqual(peerings[0]["spec"]["sites"], ["cluster", "default"])
+        self.assertIs(peerings[0]["spec"]["meshNodes"], False)
 
     def test_identity_survives_upgrade_not_replacement(self):
         before = pair.identity(self.sites, [self.cp, self.vm])

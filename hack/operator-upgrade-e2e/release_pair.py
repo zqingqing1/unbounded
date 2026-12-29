@@ -231,6 +231,13 @@ def install(cli, config):
         "--cluster-node-cidr", CONTROL_IP + "/32", "--node-cidr", VM_IP + "/32",
         "--cluster-pod-cidr", CONTROL_POOL, "--pod-cidr", VM_POOL,
         "--manage-cni-plugin=false", timeout=180)
+    # Both gateway endpoints are on-link. Keep their /32s out of the overlay
+    # without creating a direct Pod mesh that bypasses the gateway.
+    kubectl("create", "-f", "-", stdin=json.dumps({
+        "apiVersion": "net.unbounded-cloud.io/v1alpha1", "kind": "SitePeering",
+        "metadata": {"name": "vm-bridge"},
+        "spec": {"sites": ["cluster", "default"], "meshNodes": False},
+    }))
     # The CLI creates an External pool, but kind has no routable public gateway.
     kubectl("patch", "gatewaypools.net.unbounded-cloud.io/gw-main", "--type=merge",
             "-p", json.dumps({"spec": {"type": "Internal"}}))

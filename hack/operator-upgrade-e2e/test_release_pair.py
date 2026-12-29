@@ -143,14 +143,19 @@ class QualificationTest(unittest.TestCase):
         if not shutil.which("sh"):
             self.skipTest("requires a POSIX shell")
         command = pair.probe("before", "10.244.0.9", "10.96.0.1")
-        for answer, body, code in (("10.96.0.1", "before", 0), ("10.96.0.10", "before", 11),
-                                   ("NXDOMAIN", "before", 11), ("10.96.0.1", "after", 12)):
+        for answer, body, markers in (("10.96.0.1", "before", []),
+                                      ("10.96.0.10", "before", ["DNS_WRONG_ADDRESS"]),
+                                      ("NXDOMAIN", "after", ["DNS_LOOKUP_FAILED", "HTTP_FAILED"]),
+                                      ("10.96.0.1", "after", ["HTTP_FAILED"])):
             stubs = f"""
-nslookup() {{ test "$1" = kubernetes.default.svc.cluster.local && echo 'Address: {answer}'; }}
+nslookup() {{ test "$1" = -type=A && test "$2" = kubernetes.default.svc.cluster.local. &&
+    test '{answer}' != NXDOMAIN && echo 'Address: {answer}'; }}
 wget() {{ test "$4" = http://10.244.0.9:8080/ && echo '{body}'; }}
 """
-            result = subprocess.run([*command[:2], stubs + command[2], *command[3:]])
-            self.assertEqual(result.returncode, code)
+            result = subprocess.run([*command[:2], stubs + command[2], *command[3:]],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.stdout.split(), markers)
+            self.assertEqual(result.returncode == 0, not markers)
 
     def test_refuses_host_network_or_host_ip_even_if_pod_is_ready(self):
         for host_network, pod_ip in [(True, "10.244.0.3"), (False, "192.168.100.2")]:

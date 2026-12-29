@@ -166,11 +166,19 @@ def check_vm_network(vm):
 def probe(phase, remote_ip, service_ip):
     # Kubelet runs this locally; the API server need not stream exec to the VM.
     return ["sh", "-c", """
-answer=$(nslookup kubernetes.default.svc.cluster.local) &&
-    printf '%s\\n' "$answer" | awk -v ip="$1" '$NF == ip { found=1 } END { exit !found }' ||
-    { echo DNS_FAILED; exit 11; }
-body=$(wget -T 5 -qO- "http://$2:8080/") && [ "$body" = "$3" ] ||
-    { echo HTTP_FAILED; exit 12; }
+rc=0
+if ! answer=$(nslookup -type=A kubernetes.default.svc.cluster.local. 2>/dev/null); then
+    echo DNS_LOOKUP_FAILED
+    rc=11
+elif ! printf '%s\\n' "$answer" | awk -v ip="$1" '$NF == ip { found=1 } END { exit !found }'; then
+    echo DNS_WRONG_ADDRESS
+    rc=11
+fi
+if ! body=$(wget -T 5 -qO- "http://$2:8080/") || [ "$body" != "$3" ]; then
+    echo HTTP_FAILED
+    rc=12
+fi
+exit "$rc"
 """, "probe", service_ip, remote_ip, phase]
 
 
@@ -197,7 +205,7 @@ def workloads(phase, vm):
         except RuntimeError:
             events = get("events", "-n", "default", "--field-selector", f"involvedObject.name={name}")
             for event in events["items"]:
-                for marker in ("DNS_FAILED", "HTTP_FAILED"):
+                for marker in ("DNS_LOOKUP_FAILED", "DNS_WRONG_ADDRESS", "HTTP_FAILED"):
                     if marker in event.get("message", ""):
                         print(f"{name}: {marker}", flush=True)
             raise

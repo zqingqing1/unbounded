@@ -76,7 +76,7 @@ jobs:
         id: target
         run: python3 hack/operator-upgrade-e2e/release_pair.py after
 
-      - name: Diagnose failed qualification routes
+      - name: Diagnose failed qualification scheduling and routes
         if: failure() && (steps.source.outcome == 'failure' || steps.target.outcome == 'failure')
         timeout-minutes: 2
         env:
@@ -90,9 +90,25 @@ jobs:
           import e2e
 
           phase = os.environ["PHASE"]
+          operators = pair.get("pods", "-n", pair.SYSTEM, "-l", "app.kubernetes.io/name=unbounded-operator")
+          for pod in operators["items"]:
+              print(pod["metadata"]["name"], pod["spec"].get("nodeName", "unassigned"),
+                    pod["status"]["phase"])
+              for condition in pod["status"].get("conditions", []):
+                  if condition["type"] == "PodScheduled" and condition["status"] == "False":
+                      print(condition.get("reason"), condition.get("message", "")[:500])
+              for container in pod["status"].get("containerStatuses", []):
+                  if "waiting" in container["state"]:
+                      print(container["name"], container["state"]["waiting"].get("reason"))
+
+          # Rollout checks can fail before the phase creates any probe Pods.
+          pods = {p["metadata"]["name"]: p for p in pair.get("pods", "-n", "default")["items"]}
           def pod_ip(role, pool):
-              pod = pair.get(f"pod/{role}-{phase}", "-n", "default")
-              ip = ip_address(pod["status"]["podIP"])
+              pod = pods.get(f"{role}-{phase}", {})
+              address = pod.get("status", {}).get("podIP")
+              if not address:
+                  return None
+              ip = ip_address(address)
               pair.require(ip in ip_network(pool), f"unexpected {role} address")
               return str(ip)
 
@@ -111,6 +127,8 @@ jobs:
               for command in (["ip", "-4", "route", "get", pod],
                               ["ip", "-4", "route", "get", host],
                               ["sysctl", "-n", "net.ipv4.ip_forward"]):
+                  if None in command:
+                      continue
                   try:
                       print(label, *command, "=>", pair.run(*prefix, *command, timeout=10))
                   except RuntimeError:

@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 90
     env:
       KIND_CLUSTER_NAME: operator-pair
-      VM_NAME: operator-pair-worker
+      VM_NAME: operator-pair-vm
       VM_SUBNET: "192.168.100"
       VM_IP: "192.168.100.10"
       HOST_BASE_OS: ubuntu2404
@@ -44,6 +44,16 @@ jobs:
             test -x kubectl-unbounded
           done
 
+      - name: Configure a non-gateway kind worker for the second operator replica
+        run: |
+          cat > "$RUNNER_TEMP/pair-kind.yaml" <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+            - role: worker
+          EOF
+
       - name: Create kind and Ubuntu worker VM
         id: setup
         uses: ./.github/actions/agent-e2e-kind-control-plane
@@ -51,7 +61,25 @@ jobs:
           cluster-name: ${{ env.KIND_CLUSTER_NAME }}
           vm-subnet: ${{ env.VM_SUBNET }}
           kind-version: v0.31.0
+          kind-config: ${{ runner.temp }}/pair-kind.yaml
           node-image: kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+
+      - name: Attach non-gateway kind worker to the VM bridge
+        run: |
+          worker="${KIND_CLUSTER_NAME}-worker"
+          pid=$(docker inspect "$worker" --format '{{.State.Pid}}')
+          sudo ip link add veth-pair-w type veth peer name eth-pair-w
+          sudo ip link set veth-pair-w master virbr-e2e
+          sudo ip link set veth-pair-w up
+          sudo ip link set eth-pair-w netns "$pid"
+          sudo nsenter -t "$pid" -n ip addr add "${VM_SUBNET}.3/24" dev eth-pair-w
+          sudo nsenter -t "$pid" -n ip link set eth-pair-w up
+          PYTHONPATH=hack/agent/e2e-kind python3 - <<'PY'
+          import e2e
+          e2e.pin_kubeconfig("configure-kind-node-ip")
+          e2e.configure_kind_node_ip(f"{e2e.KIND_CLUSTER_NAME}-worker", f"{e2e.VM_SUBNET}.3")
+          PY
+          kubectl wait --for=condition=Ready nodes --all --timeout=180s
 
       - name: Verify live QEMU KVM acceleration
         run: |

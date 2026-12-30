@@ -19,7 +19,7 @@ def bootstrap(cli, config, endpoint, ssh):
             copy.write(Path(config).read_bytes())
         run("kubectl", "--kubeconfig", copy.name, "config", "set-cluster", "kind-operator-pair",
             "--server", endpoint)
-        script = run(cli, "machine", "manual-bootstrap", "operator-pair-worker",
+        script = run(cli, "machine", "manual-bootstrap", "operator-pair-vm",
                      "--kubeconfig", copy.name, "--site", "default", "--agent-version", SOURCE,
                      "--node-ip", VM_IP, timeout=120)
     require(script.startswith("#!/bin/bash\n") and f'"ApiServer": "{endpoint}"' in script,

@@ -25,32 +25,39 @@ def node(name, ip, site, pool):
 class QualificationTest(unittest.TestCase):
     def setUp(self):
         self.cp = node("operator-pair-control-plane", "192.168.100.2", "cluster", "10.244.0.0/24")
-        self.vm = node("agent-e2e", "192.168.100.10", "default", "10.244.1.0/24")
+        self.extra = node("operator-pair-worker", "192.168.100.3", "cluster", "10.244.1.0/24")
+        self.extra["metadata"]["labels"] = {"unbounded-cloud.io/site": "cluster"}
+        self.vm = node("agent-e2e", "192.168.100.10", "default", "10.244.2.0/24")
+        self.kinds = {"operator-pair-control-plane", "operator-pair-worker"}
+        self.nodes = [self.cp, self.extra, self.vm]
         self.sites = {"default": "site-a", "cluster": "site-b"}
 
     def test_requires_single_real_ready_worker(self):
-        containers = {"operator-pair-control-plane"}
-        self.assertEqual(pair.worker([self.cp, self.vm], containers), "agent-e2e")
-        for nodes, kinds in [([self.cp], containers), ([self.cp, self.vm, self.vm], containers),
-                             ([self.cp, self.vm], containers | {"agent-e2e"})]:
+        self.assertEqual(pair.worker(self.nodes, self.kinds), "agent-e2e")
+        for nodes, kinds in [([self.cp, self.vm], self.kinds), (self.nodes + [self.vm], self.kinds),
+                             (self.nodes, self.kinds | {"agent-e2e"})]:
             with self.assertRaises(RuntimeError):
                 pair.worker(nodes, kinds)
+        with patch.dict(self.extra["metadata"]["labels"], {pair.GATEWAY: "true"}), self.assertRaises(RuntimeError):
+            pair.worker(self.nodes, self.kinds)
         self.vm["status"]["conditions"] = []
         with self.assertRaises(RuntimeError):
-            pair.worker([self.cp, self.vm], containers)
+            pair.worker(self.nodes, self.kinds)
 
     def test_cluster_site_has_a_gateway_for_both_site_assignments(self):
         del self.cp["metadata"]["labels"]["unbounded-cloud.io/unbounded-net-gateway"]
         with self.assertRaises(RuntimeError):
-            pair.worker([self.cp, self.vm], {"operator-pair-control-plane"})
+            pair.worker(self.nodes, self.kinds)
 
     def test_install_uses_private_bridge_gateway_without_external_ip_or_replacing_kindnet(self):
-        with (patch.object(pair, "get", return_value={"items": [self.cp]}),
+        with (patch.object(pair, "get", return_value={"items": [self.extra, self.cp]}),
               patch.object(pair, "sites"), patch.object(pair, "run") as run):
             pair.install("cli", "config")
         commands = [call.args for call in run.call_args_list]
         init = next(cmd for cmd in commands if cmd[:3] == ("cli", "site", "init"))
         self.assertIn("--manage-cni-plugin=false", init)
+        self.assertEqual(init[init.index("--cluster-pod-cidr") + 1], "10.244.0.0/23")
+        self.assertEqual(init[init.index("--pod-cidr") + 1], "10.244.2.0/24")
         patches = [cmd for cmd in commands[commands.index(init) + 1:]
                    if cmd[:3] == ("kubectl", "patch", "gatewaypools.net.unbounded-cloud.io/gw-main")]
         self.assertEqual(len(patches), 1)
@@ -75,7 +82,7 @@ class QualificationTest(unittest.TestCase):
         for node_obj, key, value in [(self.vm["status"]["addresses"][0], "address", "192.168.100.11"),
                                      (self.cp["metadata"]["labels"], "unbounded-cloud.io/site", "default")]:
             with patch.dict(node_obj, {key: value}), self.assertRaises(RuntimeError):
-                pair.worker([self.cp, self.vm], {"operator-pair-control-plane"})
+                pair.worker(self.nodes, self.kinds)
 
     def test_old_or_incomplete_deployment_cannot_pass(self):
         template = {"containers": [{"name": "controller", "image": "ghcr.io/azure/unbounded-operator:v0.32.0"}]}
@@ -95,9 +102,9 @@ class QualificationTest(unittest.TestCase):
         spec = {"containers": [{"name": "node", "image": "ghcr.io/azure/unbounded-net-node:v0.32.0"}]}
         ds = {"metadata": {"generation": 1, "uid": "ds", "name": "unbounded-net-node"},
               "spec": {"template": {"spec": spec}},
-              "status": {"observedGeneration": 1, "desiredNumberScheduled": 2,
-                         "updatedNumberScheduled": 2, "numberReady": 2, "numberAvailable": 2,
-                         "currentNumberScheduled": 2}}
+              "status": {"observedGeneration": 1, "desiredNumberScheduled": 3,
+                         "updatedNumberScheduled": 3, "numberReady": 3, "numberAvailable": 3,
+                         "currentNumberScheduled": 3}}
         pod = {"metadata": {"ownerReferences": [{"uid": "ds", "controller": True}]},
                "spec": dict(spec, nodeName="agent-e2e"),
                "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
@@ -121,7 +128,7 @@ class QualificationTest(unittest.TestCase):
                 return {"spec": {"clusterIP": "10.96.0.1"}}
             server = resource.startswith("pod/server-")
             return {"metadata": {}, "spec": {"nodeName": pair.CONTROL if server else "agent-e2e"},
-                    "status": {"podIP": "10.244.0.9" if server else "10.244.1.9",
+                    "status": {"podIP": "10.244.0.9" if server else "10.244.2.9",
                                "conditions": [{"type": "Ready", "status": "True"}]}}
 
         for phase in ("before", "after"):

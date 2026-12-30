@@ -12,6 +12,10 @@ inputs:
     description: Optional Kind node image, including digest.
     required: false
     default: ""
+  kind-config:
+    description: Optional kind cluster configuration file.
+    required: false
+    default: ""
   vm-subnet:
     description: VM subnet prefix.
     required: true
@@ -55,6 +59,7 @@ runs:
         cluster_name: ${{ inputs['cluster-name'] }}
         version: ${{ inputs['kind-version'] }}
         node_image: ${{ inputs['node-image'] }}
+        config: ${{ inputs['kind-config'] }}
 
     - name: Validate harness contracts
       shell: bash

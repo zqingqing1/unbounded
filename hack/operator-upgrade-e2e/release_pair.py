@@ -14,11 +14,13 @@ import time
 
 SOURCE, TARGET = "v0.30.0", "v0.32.0"
 CONTROL = "operator-pair-control-plane"
+KIND_WORKER = "operator-pair-worker"
 GATEWAY = "unbounded-cloud.io/unbounded-net-gateway"
 SYSTEM = "unbounded-system"
 VM_IP = "192.168.100.10"
 CONTROL_IP = "192.168.100.2"
-CONTROL_POOL, VM_POOL = "10.244.0.0/24", "10.244.1.0/24"
+CONTROL_POOL, KIND_POOL, VM_POOL = "10.244.0.0/24", "10.244.1.0/24", "10.244.2.0/24"
+KIND_IP = "192.168.100.3"
 
 
 def require(ok, reason):
@@ -69,7 +71,7 @@ def check_node(node, site, ip, pool):
 
 
 def worker(nodes, containers):
-    require(len(nodes) == 2 and containers == {CONTROL}, "expected one kind control plane and one VM")
+    require(len(nodes) == 3 and containers == {CONTROL, KIND_WORKER}, "expected two kind nodes and one VM")
     for node in nodes:
         meta = node["metadata"]
         labels = meta["labels"]
@@ -78,12 +80,16 @@ def worker(nodes, containers):
                     and labels.get("unbounded-cloud.io/site") == "cluster", "expected cluster Site control plane")
             require(labels.get(GATEWAY) == "true", "control plane must match gw-main")
             check_node(node, "cluster", CONTROL_IP, CONTROL_POOL)
+        elif meta["name"] == KIND_WORKER:
+            require(labels.get("unbounded-cloud.io/site") == "cluster" and labels.get(GATEWAY) != "true"
+                    and "node-role.kubernetes.io/control-plane" not in labels, "expected non-gateway kind worker")
+            check_node(node, "cluster", KIND_IP, KIND_POOL)
         else:
             require("node-role.kubernetes.io/control-plane" not in labels
                     and labels.get("unbounded-cloud.io/site") == "default", "expected default Site worker")
             check_node(node, "default", VM_IP, VM_POOL)
     names = {n["metadata"]["name"] for n in nodes}
-    require(CONTROL in names and len(names) == 2, "missing control plane or VM")
+    require(containers < names and len(names) == 3, "missing kind node or VM")
     return (names - containers).pop()
 
 
@@ -112,7 +118,7 @@ def rollout(obj, version, vm=None, pods=()):
                 ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")),
                 f"{name}: incomplete rollout")
         return
-    require(all(status.get(key) == 2 for key in ("desiredNumberScheduled", "currentNumberScheduled",
+    require(all(status.get(key) == 3 for key in ("desiredNumberScheduled", "currentNumberScheduled",
                 "updatedNumberScheduled", "numberReady", "numberAvailable")), f"{name}: incomplete rollout")
     require(any(p["spec"].get("nodeName") == vm and ready(p) and correct_image(p["spec"])
                 and any(ref.get("controller") and ref["uid"] == meta["uid"]
@@ -220,18 +226,19 @@ def workloads(phase, vm):
 
 
 def install(cli, config):
-    nodes = get("nodes")["items"]
-    require(len(nodes) == 1 and nodes[0]["metadata"]["name"] == CONTROL, "expected fresh kind cluster")
-    check_node(nodes[0], "cluster", CONTROL_IP, CONTROL_POOL)
+    nodes = {n["metadata"]["name"]: n for n in get("nodes")["items"]}
+    require(set(nodes) == {CONTROL, KIND_WORKER}, "expected fresh two-node kind cluster")
+    check_node(nodes[CONTROL], "cluster", CONTROL_IP, CONTROL_POOL)
+    check_node(nodes[KIND_WORKER], "cluster", KIND_IP, KIND_POOL)
     kubectl("label", "node", CONTROL, GATEWAY + "=true", "--overwrite")
     # The source CLI permits one available operator replica until the VM joins.
     run(cli, "install", "--kubeconfig", config, timeout=600)
-    # Both hosts share the VM bridge. Disjoint host routes avoid overlapping Sites.
+    # The two kind nodes share a Site, separate from the VM on the same bridge.
     run(cli, "site", "init", "--kubeconfig", config, "--name", "default",
-        "--cluster-node-cidr", CONTROL_IP + "/32", "--node-cidr", VM_IP + "/32",
-        "--cluster-pod-cidr", CONTROL_POOL, "--pod-cidr", VM_POOL,
+        "--cluster-node-cidr", "192.168.100.0/29", "--node-cidr", VM_IP + "/32",
+        "--cluster-pod-cidr", "10.244.0.0/23", "--pod-cidr", VM_POOL,
         "--manage-cni-plugin=false", timeout=180)
-    # Both gateway endpoints are on-link. Keep their /32s out of the overlay
+    # Both Sites are on-link. Keep their node addresses out of the overlay
     # without creating a direct Pod mesh that bypasses the gateway.
     kubectl("create", "-f", "-", stdin=json.dumps({
         "apiVersion": "net.unbounded-cloud.io/v1alpha1", "kind": "SitePeering",

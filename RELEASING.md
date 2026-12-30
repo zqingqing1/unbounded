@@ -419,8 +419,9 @@ on that line is allowed and recorded as an exception; zero blocks publication.
 Minor and major releases require both sources.
 
 The gate verifies signed release inputs before deployment and tests the
-standard deployment on Linux amd64 with each reviewed Kubernetes image
-(initially v1.35.0). Each path must pass at source, after managed rollout,
+standard deployment on Linux amd64 with each reviewed Kubernetes image.
+Each trial upgrades Unbounded while holding Kubernetes at one exact patch.
+It does not test Kubernetes upgrades. Each path must pass at source, after managed rollout,
 after the worker agent upgrade and after the gateway agent upgrade. This
 tests recovery, not uninterrupted service, other profiles or rollback.
 Missing results, failed trials or changed inputs block even forced publication.
@@ -429,9 +430,17 @@ run to qualify a fresh matrix. Do not mix attempts. Manually deploying an
 already published release verifies its artifacts but neither republishes it
 nor generates another record.
 
+When a Kubernetes minor reaches general availability (GA) in AKS, add a
+reviewed patch and matching `kindest/node` image digest to `platforms.json`.
+Verify the tag and digest against the pinned kind release. Update both
+together when refreshing a patch. Keep existing minors until an explicit
+retirement decision. Do not rewrite historical compatibility records.
+
 To rehearse on a personal fork, dispatch **Operator release compatibility**
-on its main branch. Check the run SHA, both paths to published `v0.32.0`,
-four checkpoints per path and the aggregate summary preview. This read-only
+on its main branch. Check the run SHA and both paths to published `v0.32.0`
+on every Kubernetes patch. With v1.35.8, v1.36.4 and v1.37.0, expect six
+trial jobs and 24 preview rows grouped by patch. Check that each path's
+four checkpoints link to the corresponding job. This read-only
 run cannot publish or open a PR. Before enabling upstream, separately confirm
 draft artifact access and permission for Actions to create pull requests.
 

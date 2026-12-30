@@ -51,11 +51,18 @@ class CompatibilityDocsTest(unittest.TestCase):
         e = fixture()
         page = docs.render("", e, False)
         self.assertEqual(docs.render(page, e, False), page)
-        self.assertEqual(page.count("| v1.35.0 |"), 8)
+        jobs = {(r["kubernetes"], r["source"]): r["job_url"] for r in e["results"]}
+        patches = sorted({k for k, _ in jobs}, key=c.version)
+        rows = [line.strip("| ").split(" | ") for line in page.splitlines() if line.startswith("| v")]
+        self.assertEqual(
+            [(row[0], row[1], row[2], row[-1]) for row in rows],
+            [(k, f"{source} → v0.32.0", phase, f"[job]({jobs[k, source]})")
+             for k in patches for source in ("v0.31.0", "v0.30.0")
+             for phase in ("source", "managed", "worker", "complete")],
+        )
         self.assertIn("example/gantry:3.7.2", page)
         self.assertIn("example/unbounded-operator:v0.31.0", page)
         self.assertIn("v0.32.0 / v0.30.0", page)
-        self.assertEqual(page.count(e["results"][0]["job_url"]), 4)
         history = docs.render(page, fixture("v0.32.1-rc.1"), False)
         self.assertIn("second baseline", history)
         forced = docs.render(history + "\nCustom note\n", e, True)
@@ -64,7 +71,9 @@ class CompatibilityDocsTest(unittest.TestCase):
         self.assertIn("smoke", forced)
         self.assertIn("v0.32.1-rc.1", forced)
         self.assertIn("Custom note", forced)
-        self.assertEqual(forced.count("| v1.35.0 |"), 12)
+        self.assertTrue(forced.endswith(history[len(page):] + "\nCustom note\n"))
+        for k in patches:
+            self.assertEqual(forced.count(f"| {k} |"), 12)
 
     def test_rejects_invalid_evidence(self):
         for change in (lambda e: e.update(schema_version=2), lambda e: e.update(plan_digest="stale"),

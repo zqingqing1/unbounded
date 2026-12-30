@@ -64,7 +64,7 @@ def render(existing: str, evidence: dict, forced: bool, *, maintenance=False) ->
         lines.extend(["No second baseline was available on this patch line.", ""])
     lines.extend(["| Kubernetes | Direct upgrade | Checkpoint | Operator | Managed components | Worker / gateway agent | Evidence |",
                   "|---|---|---|---|---|---|---|"])
-    for row in evidence["results"]:
+    for row in sorted(evidence["results"], key=lambda r: c.version(r["kubernetes"])):
         for check in row["checkpoints"]:
             agents, components = check["agents"], check["components"]
             lines.append(f"| {row['kubernetes']} | {row['source']} → {tag} | {check['phase']} | "

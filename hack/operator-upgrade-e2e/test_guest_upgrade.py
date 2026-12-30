@@ -11,11 +11,12 @@ import guest_upgrade as guest
 class GuestTest(unittest.TestCase):
     def test_active_daemon_must_match_both_version_and_digest(self):
         digest = "sha256:" + "a" * 64
-        for tag, sha in (("v0.30.0", "a"), ("v0.32.0", "b"), ("v0.32.0", "a")):
-            output = f"unbounded-agent {tag} (commit: abc, built: now)\n{sha * 64}  /proc/123/exe"
-            with patch.object(guest, "run", return_value=output):
-                if tag == "v0.32.0" and sha == "a":
-                    self.assertEqual(guest.active(["ssh"], tag, digest), {"version": tag, "digest": digest})
+        for version, sha in (("0.30.0", "a"), ("0.32.0", "b"), ("0.32.0", "a")):
+            output = f"unbounded-agent {version} (commit: abc, built: now)\n{sha * 64}  /proc/123/exe"
+            with self.subTest(version=version, sha=sha), patch.object(guest, "run", return_value=output):
+                if version == "0.32.0" and sha == "a":
+                    self.assertEqual(guest.active(["ssh"], "v0.32.0", digest),
+                                     {"version": "v0.32.0", "digest": digest})
                 else:
                     with self.assertRaises(RuntimeError):
                         guest.active(["ssh"], "v0.32.0", digest)

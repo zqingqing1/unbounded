@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -115,6 +116,34 @@ class QualificationTest(unittest.TestCase):
                                    (config, {"metadata": {"annotations": {}}})):
                 with self.assertRaises(RuntimeError):
                     pair.check_config(live, config, component, [consumer])
+
+    def test_upgrade_preserves_source_configs_but_requires_target_rollouts(self):
+        def inventory(folder, release):
+            return folder.name, {("ConfigMap", name): {"metadata": {"name": name},
+                                                       "data": {"config.yaml": release}}
+                                 for name in pair.CONFIGS}
+
+        releases = {"v0.30.0": "ok", "v0.32.0": "new default"}
+        with (patch.dict(pair.os.environ, PAIR_SOURCE="v0.30.0"),
+              patch.object(pair, "release_inventory", inventory)):
+            workloads, resources = pair.checkpoint_inventory(Path("."), releases, "v0.32.0")
+        self.assertEqual(workloads, "v0.32.0")
+        for name in ("unbounded-operator-config", "token-refresher"):
+            self.assertEqual(resources["ConfigMap", name]["data"]["config.yaml"], "new default")
+        with self.subTest(name="machina-config"):
+            self.assertEqual(resources["ConfigMap", "machina-config"]["data"]["config.yaml"], "ok")
+        for component, name in (("net", "unbounded-net-config"), ("gantry", "gantry-config")):
+            manifest = resources["ConfigMap", name]
+            live = {"metadata": {"name": name}, "data": {"config.yaml": "ok"}}
+            key = f"unbounded-cloud.io/{component}-config-hash"
+            digest = "e27b09f7b68b07453ded317eb550ffe6edbeddf8f77115bcfad1b8035da9aa5e"
+            consumer = {"metadata": {"annotations": {key: digest}}}
+            with self.subTest(name=name):
+                pair.check_config(live, manifest, component, [consumer])
+                with self.assertRaisesRegex(RuntimeError, "stale config"):
+                    pair.check_config(dict(live, data={"config.yaml": "new default"}), manifest, component, [consumer])
+                with self.assertRaisesRegex(RuntimeError, "stale rollout hash"):
+                    pair.check_config(live, manifest, component, [consumer, {"metadata": {}}])
 
     def test_gateway_must_be_the_dedicated_vm_not_kind(self):
         with patch.dict(self.cp["metadata"]["labels"], {pair.GATEWAY: "true"}), self.assertRaises(RuntimeError):

@@ -643,6 +643,18 @@ def install(cli, config):
             "--timeout=300s", timeout=310)
 
 
+def checkpoint_inventory(root, releases, tag):
+    workloads, resources = release_inventory(root / tag, releases[tag])
+    source = os.environ["PAIR_SOURCE"]
+    if tag != source:
+        # These defaults are create-only. Machina also reconciles the API
+        # endpoint, which check_config verifies along with current rollout hashes.
+        _, original = release_inventory(root / source, releases[source])
+        for name in ("unbounded-net-config", "gantry-config", "machina-config"):
+            resources["ConfigMap", name] = original["ConfigMap", name]
+    return workloads, resources
+
+
 def qualify(phase: str) -> dict:
     import guest_upgrade as guest
 
@@ -651,7 +663,7 @@ def qualify(phase: str) -> dict:
     plan = json.loads((root / "plan.json").read_text())
     tag, worker_tag, gateway_tag = versions(phase)
     releases = plan["releases"]
-    expected = release_inventory(root / tag, releases[tag])
+    expected = checkpoint_inventory(root, releases, tag)
     remote = {role: guest.ssh(role) for role in ("worker", "gateway")}
 
     def observe():

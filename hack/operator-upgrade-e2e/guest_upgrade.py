@@ -45,7 +45,8 @@ test "$pid" = "$(systemctl show -p MainPID --value "$unit")"
 systemctl is-active --quiet "$unit"
 """)
     lines = output.splitlines()
-    require(len(lines) == 2 and lines[0].split()[:2] == ["unbounded-agent", tag]
+    # GoReleaser embeds .Version without the release tag's leading v.
+    require(len(lines) == 2 and lines[0].split()[:2] == ["unbounded-agent", tag.removeprefix("v")]
             and lines[1].split()[:1] == [digest.removeprefix("sha256:")],
             "active agent version or digest mismatch")
-    return {"version": lines[0].split()[1], "digest": "sha256:" + lines[1].split()[0]}
+    return {"version": tag, "digest": "sha256:" + lines[1].split()[0]}

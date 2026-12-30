@@ -70,12 +70,12 @@ class CompatibilityTest(unittest.TestCase):
         evidence = c.aggregate(plan, rows[::-1])
         self.assertEqual(evidence["results"], rows)
         self.assertEqual(evidence["plan"], plan)
-        for bad in (rows[:1], rows + rows[:1], [rows[0], rows[0]]):
+        for bad in (rows[:-1], rows + rows[:1], rows[:-1] + rows[:1]):
             with self.assertRaises(ValueError):
                 c.aggregate(plan, bad)
         for key in ("sha", "plan_digest", "source", "node_image", "job_url"):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                c.aggregate(plan, [dict(rows[0], **{key: "stale"}), rows[1]])
+                c.aggregate(plan, [dict(rows[0], **{key: "stale"}), *rows[1:]])
         for mutate in (lambda x: x.pop(), lambda x: x.reverse(),
                        lambda x: x[0].update(seconds=float("nan")),
                        lambda x: x[1]["agents"].pop("gateway"),
@@ -150,21 +150,27 @@ class CompatibilityTest(unittest.TestCase):
         result = c.plan("v0.11.1", releases, platforms)
         self.assertTrue(result["missing_second_baseline"])
         self.assertEqual(result["include"], [
-            dict(source="v0.11.0", target="v0.11.1", **platforms[0])])
-        for invalid in ([], platforms * 2, [dict(platforms[0], node_image="kindest/node:latest")]):
+            dict(source="v0.11.0", target="v0.11.1", **p) for p in platforms])
+        for invalid in ([], platforms * 2, [dict(platforms[0], node_image="kindest/node:latest")],
+                        [dict(platforms[0], kubernetes="v1.34.0")]):
             with self.assertRaises(ValueError):
                 c.plan("v0.11.1", releases, invalid)
 
     def test_all_pins_cross_two_distinct_same_line_baselines(self):
         releases = finals("v0.10.8", "v0.11.0", "v0.11.1", "v0.11.2", "v0.11.2")
-        platforms = [dict(platform="linux-amd64", kubernetes=k,
-                          node_image=f"kindest/node:{k}@sha256:" + "a" * 64)
-                     for k in ("v1.35.0", "v1.36.0")]
-        result = c.plan("v0.11.3", releases, platforms)
-        self.assertFalse(result["missing_second_baseline"])
-        self.assertEqual([(r["source"], r["kubernetes"]) for r in result["include"]], [
-            ("v0.11.2", "v1.35.0"), ("v0.11.2", "v1.36.0"),
-            ("v0.11.1", "v1.35.0"), ("v0.11.1", "v1.36.0")])
+        platforms = json.loads(Path(__file__).with_name("platforms.json").read_text())
+        minors = {p["kubernetes"].rsplit(".", 1)[0] for p in platforms}
+        self.assertLessEqual({"v1.35", "v1.36", "v1.37"}, minors)
+        next_version = f"v1.{max(int(m.split('.')[1]) for m in minors) + 1}.0"
+        extra = dict(platform="linux-amd64", kubernetes=next_version,
+                     node_image=f"kindest/node:{next_version}@sha256:" + "a" * 64)
+        for pins in (platforms, platforms + [extra]):
+            with self.subTest(pins=len(pins)):
+                result = c.plan("v0.11.3", releases, pins)
+                self.assertFalse(result["missing_second_baseline"])
+                self.assertEqual(result["include"], [
+                    dict(source=s, target="v0.11.3", **p)
+                    for s in ("v0.11.2", "v0.11.1") for p in pins])
 
     def test_insufficient_or_invalid(self):
         for target in ("v0.11.1", "v0.11.0", "v0.11.0-rc.1", "v0.011.0"):

@@ -146,7 +146,7 @@ jobs:
         with:
           cluster-name: ${{ env.KIND_CLUSTER_NAME }}
           vm-subnet: ${{ env.VM_SUBNET }}
-          kind-version: v0.31.0
+          kind-version: v0.33.0
           kind-config: ${{ runner.temp }}/pair-kind.yaml
           node-image: ${{ steps.inputs.outputs.node_image }}
 

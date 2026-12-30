@@ -43,6 +43,7 @@ type workflowJob struct {
 	Environment any               `yaml:"environment"`
 	Steps       []struct {
 		ID   string            `yaml:"id"`
+		If   string            `yaml:"if"`
 		Uses string            `yaml:"uses"`
 		Run  string            `yaml:"run"`
 		With map[string]string `yaml:"with"`
@@ -66,6 +67,7 @@ func TestReleaseRequiresCompatibilityEvenWithoutSoak(t *testing.T) {
 
 	gate := wf.Jobs["compatibility"]
 	if gate.Uses != "./.github/workflows/operator-release-pair.yaml" ||
+		!strings.Contains(gate.If, "needs.verify.outputs.mode == 'draft'") ||
 		fmt.Sprint(gate.Needs) != "[resolve verify]" || gate.Permissions["contents"] != "read" {
 		t.Error("expected read-only qualification after draft verification")
 	}
@@ -74,6 +76,8 @@ func TestReleaseRequiresCompatibilityEvenWithoutSoak(t *testing.T) {
 		job := wf.Jobs[name]
 		guard, _, _ := strings.Cut(job.If, "||")
 		if !strings.Contains(fmt.Sprint(job.Needs), "compatibility") ||
+			!strings.Contains(guard, "needs.verify.outputs.mode == 'draft' &&") ||
+			!strings.Contains(guard, "needs.compatibility.outputs.evidence == format('compatibility-{0}-{1}', github.run_id, github.run_attempt)") ||
 			!strings.Contains(guard, "needs.compatibility.result == 'success' &&") ||
 			!strings.Contains(guard, "needs.resolve.result == 'success' &&") ||
 			!strings.Contains(guard, "!cancelled()") {
@@ -83,6 +87,28 @@ func TestReleaseRequiresCompatibilityEvenWithoutSoak(t *testing.T) {
 		var script strings.Builder
 		for _, step := range job.Steps {
 			script.WriteString(step.Run)
+			if name == "deploy" && strings.Contains(step.Run, "verify-release-artifacts.sh") && step.If != "" {
+				t.Error("redeploy must still verify artifacts")
+			}
+		}
+
+		if name == "deploy" {
+			for _, want := range []string{
+				"github.event_name == 'workflow_dispatch'",
+				"needs.verify.outputs.mode == 'redeploy'",
+				"needs.compatibility.result == 'skipped'",
+			} {
+				if !strings.Contains(job.If, want) {
+					t.Errorf("manual redeploy missing %q", want)
+				}
+			}
+
+			if !strings.Contains(script.String(), "compatibility.py mode") ||
+				!strings.Contains(script.String(), "verify-release-artifacts.sh") {
+				t.Error("redeploy must recheck published status and signatures")
+			}
+		} else if strings.Contains(job.If, "redeploy") {
+			t.Errorf("%s cannot republish a redeploy", name)
 		}
 
 		before, _, found := strings.Cut(script.String(), "gh release edit")

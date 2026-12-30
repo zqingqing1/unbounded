@@ -22,14 +22,15 @@ API = f"repos/{REPO}"
 CLI = "kubectl-unbounded-linux-amd64.tar.gz"
 AGENT = "unbounded-agent-linux-amd64"
 FINAL = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+CANDIDATE = re.compile(FINAL.pattern + r"(?:-rc\.[1-9][0-9]*)?")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 JOB_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+/job/\d+")
 
 
 def version(tag):
-    match = FINAL.fullmatch(tag)
+    match = CANDIDATE.fullmatch(tag)
     if not match:
-        raise ValueError(f"not a final release: {tag}")
+        raise ValueError(f"not a final or rc.N release: {tag}")
     return tuple(map(int, match.groups()))
 
 
@@ -64,12 +65,25 @@ def plan(target: str, releases: list[dict], platforms: list[dict]) -> dict:
 
 
 def select_release(releases, tag, sha, draft_sha=None):
-    matches = [r for r in releases if r["tag_name"] == tag and
-               r["draft"] is (draft_sha is not None) and r["prerelease"] is False]
-    if (len(matches) != 1 or not re.fullmatch("[a-f0-9]{40}", sha)
+    matches = [r for r in releases if r["tag_name"] == tag]
+    if (not CANDIDATE.fullmatch(tag) or len(matches) != 1
+            or matches[0]["draft"] is not (draft_sha is not None)
+            or matches[0]["prerelease"] is not ("-rc." in tag)
+            or not re.fullmatch("[a-f0-9]{40}", sha)
             or (draft_sha is not None and sha != draft_sha)):
         raise ValueError(f"missing, ambiguous or mismatched release: {tag}")
     return matches[0]
+
+
+def mode(tag, sha, event):
+    matches = [r for r in release_list() if r["tag_name"] == tag]
+    if not re.fullmatch("[a-f0-9]{40}", sha) or tag_sha(tag) != sha:
+        raise ValueError("resolved tag moved")
+    # Historical published tags can predate the rc.N policy. Never qualify them as drafts.
+    if event == "workflow_dispatch" and len(matches) == 1 and matches[0]["draft"] is False:
+        return "redeploy"
+    select_release(matches, tag, sha, sha)
+    return "draft"
 
 
 def sha256(path):
@@ -323,6 +337,10 @@ def unpack(root, digest, source, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    classify = commands.add_parser("mode")
+    classify.add_argument("target")
+    classify.add_argument("sha")
+    classify.add_argument("event", choices=["workflow_dispatch", "workflow_run"])
     commands.add_parser("resolve").add_argument("target")
     prepare = commands.add_parser("stage")
     prepare.add_argument("root", type=Path)
@@ -345,7 +363,9 @@ def main():
     extract.add_argument("source")
     extract.add_argument("target")
     args = parser.parse_args()
-    if args.command == "resolve":
+    if args.command == "mode":
+        print(mode(args.target, args.sha, args.event))
+    elif args.command == "resolve":
         print(json.dumps(resolve(args.target, release_list())))
     elif args.command == "stage":
         print(stage(args.root, args.target, args.draft_sha))

@@ -53,7 +53,7 @@ on:
     workflows: ["unbounded release"]
     types: [completed]
 
-  # Manual trigger for qualifying and publishing a final-version draft.
+  # Qualify a draft or redeploy an already published tag without publishing again.
   workflow_dispatch:
     inputs:
       tag:
@@ -236,14 +236,27 @@ jobs:
     timeout-minutes: 60
     outputs:
       digest: ${{ steps.freeze.outputs.digest }}
+      mode: ${{ steps.classify.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - name: Distinguish published manual redeploys from drafts
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          mode=$(python3 hack/operator-upgrade-e2e/compatibility.py mode "$TAG" "$SHA" "$GITHUB_EVENT_NAME")
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.classify.outputs.mode == 'draft'
       - run: python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+        if: steps.classify.outputs.mode == 'draft'
       - name: Freeze draft and published baselines
+        if: steps.classify.outputs.mode == 'draft'
         id: freeze
         env:
           GH_TOKEN: ${{ github.token }}
@@ -254,6 +267,7 @@ jobs:
           digest=$(sha256sum "$RUNNER_TEMP/verified/plan.json")
           echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.classify.outputs.mode == 'draft'
         with:
           name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/verified
@@ -263,7 +277,10 @@ jobs:
 
   compatibility:
     needs: [resolve, verify]
-    if: needs.resolve.result == 'success' && needs.verify.result == 'success' && needs.verify.outputs.digest != '' && needs.resolve.outputs.tag != ''
+    if: >
+      needs.resolve.result == 'success' && needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'draft' && needs.verify.outputs.digest != '' &&
+      needs.resolve.outputs.tag != ''
     permissions:
       contents: read
       actions: read
@@ -284,17 +301,24 @@ jobs:
   # are only visible to tokens with push access.
   # ---------------------------------------------------------------------------
   deploy:
-    needs: [resolve, compatibility]
+    needs: [resolve, verify, compatibility]
     # unbounded-stable soaks main only. A release cut from a release branch
     # skips deploy, Orca and smoke entirely; see resolve's classify step.
     if: >
       !cancelled() &&
       github.repository == 'Azure/unbounded' &&
       needs.resolve.result == 'success' &&
-      needs.compatibility.result == 'success' &&
-      needs.compatibility.outputs.digest != '' &&
-      needs.compatibility.outputs.evidence != '' &&
-      needs.resolve.outputs.from_main == 'true'
+      needs.verify.result == 'success' &&
+      needs.resolve.outputs.from_main == 'true' &&
+      (
+        (needs.verify.outputs.mode == 'draft' &&
+         needs.compatibility.result == 'success' &&
+         needs.compatibility.outputs.digest != '' &&
+         needs.compatibility.outputs.evidence == format('compatibility-{0}-{1}', github.run_id, github.run_attempt)) ||
+        (github.event_name == 'workflow_dispatch' &&
+         needs.verify.outputs.mode == 'redeploy' &&
+         needs.compatibility.result == 'skipped')
+      )
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -429,18 +453,25 @@ jobs:
           sparse-checkout-cone-mode: true
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.verify.outputs.mode == 'draft'
         with:
           name: ${{ needs.compatibility.outputs.evidence }}
           path: ${{ runner.temp }}/qualified
-      - name: Bind deploy inputs to the qualified draft
+      - name: Bind deploy inputs to the qualified draft or published rollback
         env:
           GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.verify.outputs.mode }}
           DIGEST: ${{ needs.compatibility.outputs.digest }}
           SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           [[ "$(git rev-parse HEAD)" == "$SHA" ]]
-          python3 _deploy-tools/hack/operator-upgrade-e2e/compatibility.py revalidate \
-            "$RUNNER_TEMP/qualified/compatibility.json" "$DIGEST" "$TAG" "$SHA" --dist dist
+          if [[ "$MODE" == redeploy ]]; then
+            mode=$(python3 _deploy-tools/hack/operator-upgrade-e2e/compatibility.py mode "$TAG" "$SHA" "$GITHUB_EVENT_NAME")
+            [[ "$mode" == redeploy ]]
+          else
+            python3 _deploy-tools/hack/operator-upgrade-e2e/compatibility.py revalidate \
+              "$RUNNER_TEMP/qualified/compatibility.json" "$DIGEST" "$TAG" "$SHA" --dist dist
+          fi
 
       - name: Verify release signatures and BOM
         # Shared with the forced-publish job so the two paths that can publish a
@@ -924,11 +955,11 @@ jobs:
   # Publish the GitHub Release once the soak succeeds: a clean deploy (core +
   # Orca) plus green smoke. If any of them fails the release stays a draft.
   #
-  # Only final-version drafts qualify. Recheck the source set, tag commits
-  # and asset digests immediately before publishing on either path.
+  # Both finals and rc.N drafts qualify. Recheck sources, tag commits and
+  # asset digests before publishing. Published redeploys never publish again.
   # ---------------------------------------------------------------------------
   publish:
-    needs: [resolve, compatibility, deploy, deploy-orca, smoke-discover, smoke-tests]
+    needs: [resolve, verify, compatibility, deploy, deploy-orca, smoke-discover, smoke-tests]
     # EVERY gate has to have succeeded, smoke-discover included. Accepting a
     # skipped smoke matrix used to publish a release that ran no smoke tests at
     # all, either because the directory had gone missing on the default branch
@@ -969,9 +1000,11 @@ jobs:
       !cancelled() &&
       github.repository == 'Azure/unbounded' &&
       needs.resolve.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'draft' &&
       needs.compatibility.result == 'success' &&
       needs.compatibility.outputs.digest != '' &&
-      needs.compatibility.outputs.evidence != '' &&
+      needs.compatibility.outputs.evidence == format('compatibility-{0}-{1}', github.run_id, github.run_attempt) &&
       inputs.force_publish != true &&
       inputs.force_publish != 'true' &&
       (
@@ -1086,7 +1119,7 @@ jobs:
   # configures it; it simply has no protection rules until they do.
   # ---------------------------------------------------------------------------
   publish-forced:
-    needs: [resolve, compatibility, deploy, deploy-orca, smoke-discover, smoke-tests]
+    needs: [resolve, verify, compatibility, deploy, deploy-orca, smoke-discover, smoke-tests]
     # Accepts the boolean and the string form for the reason given on the
     # publish job above: the REST API submits dispatch inputs as strings.
     #
@@ -1097,9 +1130,11 @@ jobs:
       !cancelled() &&
       github.repository == 'Azure/unbounded' &&
       needs.resolve.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'draft' &&
       needs.compatibility.result == 'success' &&
       needs.compatibility.outputs.digest != '' &&
-      needs.compatibility.outputs.evidence != '' &&
+      needs.compatibility.outputs.evidence == format('compatibility-{0}-{1}', github.run_id, github.run_attempt) &&
       (inputs.force_publish == true || inputs.force_publish == 'true')
     environment: unbounded-reviewers
     permissions:

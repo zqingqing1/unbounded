@@ -97,6 +97,52 @@ class CompatibilityTest(unittest.TestCase):
                      dict(finals("v0.10.2")[0], prerelease=True)]
         self.assertEqual(c.sources("v0.11.0", releases), ["v0.10.0", "v0.9.0"])
 
+    def test_rc_draft_uses_only_stable_sources_below_its_core(self):
+        target, sha = "v0.11.0-rc.12", "a" * 40
+        releases = finals("v0.9.0", "v0.10.0", "v0.11.0-rc.11", "v0.11.0")
+        candidate = dict(tag_name=target, draft=True, prerelease=True)
+        releases.append(candidate)
+        self.assertEqual(c.sources(target, releases), ["v0.10.0", "v0.9.0"])
+        self.assertEqual(c.sources("v0.11.1-rc.1", releases), ["v0.11.0"])
+        self.assertEqual(c.select_release(releases, target, sha, sha), candidate)
+        with self.assertRaises(ValueError):
+            c.select_release(releases, target, sha, "b" * 40)
+        candidate["prerelease"] = False
+        with self.assertRaises(ValueError):
+            c.select_release(releases, target, sha, sha)
+        for suffix in ("-rc.0", "-rc.01", "-beta.1", "-rc1"):
+            with self.assertRaises(ValueError):
+                c.sources("v0.11.0" + suffix, releases)
+
+    def test_only_manual_published_releases_are_redeploys(self):
+        sha = "a" * 40
+        for tag in ("v0.11.0", "v0.11.0-rc.1"):
+            release = dict(tag_name=tag, draft=False, prerelease="-" in tag)
+            with patch.object(c, "tag_sha", return_value=sha), \
+                    patch.object(c, "release_list", return_value=[release]):
+                self.assertEqual(c.mode(tag, sha, "workflow_dispatch"), "redeploy")
+                with self.assertRaises(ValueError):
+                    c.mode(tag, sha, "workflow_run")
+                with self.assertRaises(ValueError):
+                    c.mode(tag, "b" * 40, "workflow_dispatch")
+                release["draft"] = True
+                for event in ("workflow_dispatch", "workflow_run"):
+                    self.assertEqual(c.mode(tag, sha, event), "draft")
+
+    def test_legacy_prerelease_can_only_be_redeployed(self):
+        tag, sha = "v0.1.2-beta.1", "a" * 40
+        release = dict(tag_name=tag, draft=False, prerelease=True)
+        releases = [release]
+        with patch.object(c, "tag_sha", return_value=sha), \
+                patch.object(c, "release_list", return_value=releases):
+            self.assertEqual(c.mode(tag, sha, "workflow_dispatch"), "redeploy")
+            releases.append(dict(release, draft=True))
+            with self.assertRaises(ValueError):
+                c.mode(tag, sha, "workflow_dispatch")
+            releases.pop(0)
+            with self.assertRaises(ValueError):
+                c.mode(tag, sha, "workflow_dispatch")
+
     def test_patch_and_platform_matrix(self):
         releases = finals("v0.10.0", "v0.11.0")
         platforms = json.loads(Path(__file__).with_name("platforms.json").read_text())

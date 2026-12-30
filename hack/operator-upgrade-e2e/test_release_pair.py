@@ -517,6 +517,39 @@ class QualificationTest(unittest.TestCase):
                     else:
                         pair.check_vm_network("agent-e2e")
 
+    def test_dns_http_must_pass_again_after_overlay_wait(self):
+        import guest_upgrade
+
+        clients = []
+        plan = {"releases": {"S": {"assets": {pair.AGENT: "agent-digest"}}}}
+
+        def get(resource, *args):
+            if resource == "service/kubernetes":
+                return {"spec": {"clusterIP": "10.96.0.1"}}
+            server = resource.startswith("pod/server-")
+            return {"metadata": {}, "spec": {"nodeName": pair.CONTROL if server else "agent-e2e"},
+                    "status": {"podIP": "10.244.0.9" if server else "10.244.2.9",
+                               "conditions": [{"type": "Ready", "status": "True" if server or len(clients) == 1 else "False"}]}}
+
+        def kubectl(*args, **kwargs):
+            if args[0] == "create":
+                pod = json.loads(kwargs["stdin"])
+                container = pod["spec"]["containers"][0]
+                if "readinessProbe" in container:
+                    clients.append(pod["metadata"]["name"])
+                    self.assertEqual(container["readinessProbe"]["exec"]["command"],
+                                     pair.probe("source", "10.244.0.9", "10.96.0.1"))
+
+        with (patch.dict(pair.os.environ, RUNNER_TEMP="runner", PAIR_SOURCE="S", PAIR_TARGET="T"),
+              patch.object(Path, "read_text", return_value=json.dumps(plan)), patch.object(pair, "checkpoint_inventory"),
+              patch.object(guest_upgrade, "ssh"), patch.object(guest_upgrade, "active"),
+              patch.object(pair, "snapshot", return_value=({}, "agent-e2e", {})),
+              patch.object(pair, "get", get), patch.object(pair, "kubectl", kubectl),
+              patch.object(pair, "wait_healthy", side_effect=lambda *_: self.assertEqual(len(clients), 1)),
+              self.assertRaisesRegex(RuntimeError, "invalid client")):
+            pair.qualify("source")
+        self.assertEqual(len(set(clients)), 2)
+
     def test_gateway_failure_distinguishes_missing_interface_and_health_without_dumping_status(self):
         peer = {"name": "operator-pair-gateway", "peerType": "gateway", "siteName": "gateway",
                 "tunnel": {"interface": "wg0", "protocol": "WireGuard", "publicKey": "not-for-logs"},

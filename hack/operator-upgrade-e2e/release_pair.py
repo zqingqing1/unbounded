@@ -619,13 +619,21 @@ exit "$rc"
 """, "probe", service_ip, remote_ip, phase]
 
 
-def workloads(phase, vm):
+def workloads(phase, vm, *, recheck=False):
     # Fresh Pods per phase ensure both nodes can still set up Pod networking.
+    if recheck:
+        server = get("pod/server-" + phase, "-n", "default")
+        require(ready(server) and server["spec"]["nodeName"] == CONTROL and not server["spec"].get("hostNetwork")
+                and ip_address(server["status"]["podIP"]) in ip_network(CONTROL_POOL),
+                "invalid server at final probe")
+        remote_ip = server["status"]["podIP"]
     for role, node, command in (
         ("server", CONTROL, ["sh", "-ec", f"mkdir /www; echo {phase} > /www/index.html; exec httpd -f -p 8080 -h /www"]),
         ("client", vm, ["sleep", "600"]),
     ):
-        name = role + "-" + phase
+        if recheck and role == "server":
+            continue
+        name = role + "-" + phase + ("-final" if recheck else "")
         pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default"},
                "spec": {"nodeName": node, "hostNetwork": False, "restartPolicy": "Never",
                         "automountServiceAccountToken": False,
@@ -738,6 +746,8 @@ def qualify(phase: str) -> dict:
     wait_healthy(vm, remote["worker"], remote["gateway"])
     after, _, components, agents = observe()
     check_identity(current, after)
+    # A previous Ready condition can predate a long overlay recovery.
+    workloads(phase, vm, recheck=True)
     return {"phase": phase, "identity": current, "components": components, "agents": agents,
             "seconds": round(time.monotonic() - start, 3)}
 

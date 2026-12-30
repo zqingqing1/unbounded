@@ -1,19 +1,24 @@
 # Copyright (c) Microsoft Corporation.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qualify an operator-only release upgrade on the dedicated kind + VM cluster."""
+"""Qualify a staged managed and guest upgrade on the dedicated kind + VM cluster."""
 
 import argparse
+from functools import cache
 from ipaddress import ip_address, ip_network
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
+import tarfile
 import time
 
+from compatibility import AGENT, DIGEST, check_digest
 
-SOURCE, TARGET = "v0.30.0", "v0.32.0"
+
+PHASES = ("source", "managed", "worker", "complete")
+STANDARD = {"unbounded-operator", "unbounded-net-controller", "unbounded-net-node",
+            "machina-controller", "gantry", "token-refresher"}
 CONTROL = "operator-pair-control-plane"
 KIND_WORKER = "operator-pair-worker"
 GATEWAY = "unbounded-cloud.io/unbounded-net-gateway"
@@ -29,6 +34,12 @@ KIND_IP = "192.168.100.3"
 def require(ok, reason):
     if not ok:
         raise RuntimeError(reason)
+
+
+def versions(phase):
+    source, target = os.environ["PAIR_SOURCE"], os.environ["PAIR_TARGET"]
+    index = PHASES.index(phase)
+    return tuple(target if index >= step else source for step in (1, 2, 3))
 
 
 def run(*args, stdin=None, timeout=30):
@@ -67,8 +78,9 @@ def ready(obj):
 
 def check_node(node, site, ip, pool):
     status = node["status"]
-    require(ready(node) and status["nodeInfo"]["kubeletVersion"].startswith("v1.35."),
-            f"{site} node must be Ready with kubelet 1.35")
+    version = os.environ["PAIR_KUBERNETES"]
+    require(ready(node) and status["nodeInfo"]["kubeletVersion"] == version,
+            f"{site} node must be Ready with kubelet {version}")
     addresses = [a["address"] for a in status.get("addresses", []) if a["type"] == "InternalIP"]
     allocated = node["spec"].get("podCIDR")
     name = node["metadata"]["name"]
@@ -106,39 +118,127 @@ def worker(nodes, containers):
 
 
 def identity(sites, nodes):
-    return {"sites": sites, "nodes": {n["metadata"]["name"]: n["metadata"]["uid"] for n in nodes}}
+    return {"sites": sites, "nodes": {n["metadata"]["name"]: n["metadata"]["uid"] for n in nodes},
+            "cidrs": {n["metadata"]["name"]: n["spec"]["podCIDR"] for n in nodes}}
 
 
 def check_identity(before, current):
     require(before == current, "Site or Node replaced during upgrade")
 
 
-def rollout(obj, version, vm=None, pods=()):
+def containers(spec):
+    return {c["name"]: c["image"] for c in spec.get("initContainers", []) + spec["containers"]}
+
+
+def inventory(documents, images, expected=STANDARD):
+    bom = {i["reference"]: i for i in images}
+    result = {}
+    for doc in documents:
+        if not doc or doc.get("kind") not in ("Deployment", "DaemonSet"):
+            continue
+        name = doc["metadata"]["name"]
+        if name not in expected:
+            continue
+        require(name not in result, f"duplicate release manifest: {name}")
+        template = containers(doc["spec"]["template"]["spec"])
+        require(template and all(ref in bom for ref in template.values()), f"{name}: image absent from BOM")
+        result[name] = (doc["kind"], {key: bom[ref] for key, ref in template.items()})
+    require(result.keys() == expected, f"missing release manifests: {sorted(expected - result.keys())}")
+    return result
+
+
+def release_inventory(folder, release):
+    import yaml
+
+    archive = folder / f"unbounded-manifests-{folder.name}.tar.gz"
+    check_digest(archive, release["assets"][archive.name])
+    with tarfile.open(archive, "r:gz") as tar:
+        # Artifact streaming, Racer, Metalman and CenterPivot are not enabled.
+        documents = (doc for member in tar if member.isfile() and member.name.endswith(".yaml")
+                     and "/crd/" not in member.name and "/examples/" not in member.name
+                     for doc in yaml.safe_load_all(tar.extractfile(member)))
+        return inventory(documents, release["images"])
+
+
+def controller(obj):
+    return next((r["uid"] for r in obj["metadata"].get("ownerReferences", []) if r.get("controller")), None)
+
+
+def rollout(obj, images):
     meta, spec, status = obj["metadata"], obj["spec"], obj.get("status", {})
     name = meta["name"]
-    image = f"ghcr.io/azure/{name}:{version}"
-
-    def correct_image(template):
-        return any(c["name"] == ("node" if vm else "controller") and c["image"] == image
-                   for c in template["containers"])
-
     require(not meta.get("deletionTimestamp") and status.get("observedGeneration") == meta["generation"]
-            and correct_image(spec["template"]["spec"]), f"{name}: waiting for observed {version} template")
-    if not vm:
+            and containers(spec["template"]["spec"]) == images, f"{name}: waiting for observed template")
+    if obj["kind"] == "Deployment":
         desired = spec["replicas"]
         require(desired > 0 and all(status.get(key) == desired for key in
                 ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")),
                 f"{name}: incomplete rollout")
-        return
+        return desired
     require(all(status.get(key) == 4 for key in ("desiredNumberScheduled", "currentNumberScheduled",
                 "updatedNumberScheduled", "numberReady", "numberAvailable")), f"{name}: incomplete rollout")
-    require(any(p["spec"].get("nodeName") == vm and ready(p) and correct_image(p["spec"])
-                and any(ref.get("controller") and ref["uid"] == meta["uid"]
-                        for ref in p["metadata"].get("ownerReferences", [])) for p in pods),
-            f"{name}: no Ready {version} DaemonSet pod on VM")
+    return 4
 
 
-def sites():
+@cache
+def platform_digest(ref):
+    index = json.loads(run("docker", "buildx", "imagetools", "inspect", "--raw", ref))
+    matches = [m["digest"] for m in index["manifests"]
+               if m.get("platform", {}).get("os") == "linux" and m["platform"].get("architecture") == "amd64"]
+    require(len(matches) == 1, "expected one linux/amd64 manifest")
+    return matches[0]
+
+
+def running_digest(image, image_id):
+    digest = image_id.split("@")[-1]
+    require(DIGEST.fullmatch(digest), "missing running image digest")
+    if digest != image["digest"]:
+        # Some runtimes return the selected platform manifest, not the OCI index.
+        require("index" in image.get("mediaType", "") or "manifest.list" in image.get("mediaType", ""),
+                "running image digest mismatch")
+        ref = image["reference"].rsplit(":", 1)[0] + "@" + image["digest"]
+        require(digest == platform_digest(ref), "running platform digest mismatch")
+    return digest
+
+
+def managed(expected, objects):
+    resources = [o for o in objects if o["kind"] in ("Deployment", "DaemonSet", "StatefulSet")]
+    workloads = {o["metadata"]["name"]: o for o in resources}
+    require(len(resources) == len(expected) and workloads.keys() == expected.keys(),
+            f"unexpected workload inventory: {sorted(workloads.keys() ^ expected.keys())}")
+    result = {}
+    for name, (kind, images) in expected.items():
+        obj = workloads[name]
+        require(obj["kind"] == kind, f"{name}: wrong workload kind")
+        template = {key: image["reference"] for key, image in images.items()}
+        desired = rollout(obj, template)
+        owners = {obj["metadata"]["uid"]}
+        if kind == "Deployment":
+            owners = {r["metadata"]["uid"] for r in objects if r["kind"] == "ReplicaSet" and controller(r) in owners}
+        pods = [p for p in objects if p["kind"] == "Pod" and controller(p) in owners]
+        require(len(pods) == desired, f"{name}: missing or extra owned pods")
+        if kind == "DaemonSet":
+            require({p["spec"].get("nodeName") for p in pods} == {CONTROL, KIND_WORKER, GW_NODE, "operator-pair-vm"},
+                    f"{name}: incomplete node coverage")
+        observed = {}
+        for pod in pods:
+            require(ready(pod) and containers(pod["spec"]) == template, f"{name}: stale or unready pod")
+            status = pod["status"]
+            live = {s["name"]: s for s in status.get("containerStatuses", [])
+                    if s.get("ready") and "running" in s.get("state", {})}
+            live.update({s["name"]: s for s in status.get("initContainerStatuses", [])
+                         if s.get("state", {}).get("terminated", {}).get("exitCode") == 0})
+            require(live.keys() == images.keys(), f"{name}: missing active containers")
+            for key, image in images.items():
+                digest = running_digest(image, live[key].get("imageID", ""))
+                entry = observed.setdefault(key, {"reference": template[key], "digest": image["digest"], "running": []})
+                if digest not in entry["running"]:
+                    entry["running"].append(digest)
+        result[name] = observed
+    return result
+
+
+def sites(reconciled=False):
     result = {}
     for name in ("cluster", "default", "gateway"):
         site = get(f"sites.unbounded-cloud.io/{name}")
@@ -149,30 +249,58 @@ def sites():
             rules = spec.get("podCidrAssignments") or []
             require(len(rules) == 1 and rules[0].get("assignmentEnabled") is False,
                     "Kubernetes must remain the sole VM Pod CIDR allocator")
+            if reconciled:
+                pool = os.environ["PAIR_GATEWAY_CIDR" if name == "gateway" else "PAIR_WORKER_CIDR"]
+                require(rules[0].get("cidrBlocks") == [pool], f"{name}: Site CIDR drift")
+        if reconciled:
+            conditions = {c["type"] for c in site.get("status", {}).get("conditions", [])
+                          if c["status"] == "True" and c.get("reason") == "Reconciled"
+                          and c.get("observedGeneration") == site["metadata"]["generation"]}
+            require({"NetReady", "MachinaReady", "GantryReady", "TokenRefresherReady"} <= conditions,
+                    f"{name}: components not reconciled")
         result[name] = site["metadata"]["uid"]
     return result
 
 
-def snapshot(version):
+def check_gateway():
+    pool = get("gatewaypools.net.unbounded-cloud.io/gw-main")
+    nodes = pool.get("status", {}).get("nodes") or []
+    require(pool["spec"].get("type") == "Internal" and len(nodes) == 1 and nodes[0]["name"] == GW_NODE
+            and GW_IP in (nodes[0].get("internalIPs") or [])
+            and nodes[0].get("podCIDRs") == [os.environ["PAIR_GATEWAY_CIDR"]], "missing internal gateway")
+    bridge = get("sitepeerings.net.unbounded-cloud.io/vm-bridge")["spec"]
+    require(bridge.get("meshNodes") is False and set(bridge["sites"]) == {"cluster", "default", "gateway"},
+            "unexpected Site peering")
+    for site, protocol in (("cluster", "None"), ("default", "WireGuard")):
+        assignment = get(f"sitegatewaypoolassignments.net.unbounded-cloud.io/{site}")["spec"]
+        require(assignment.get("gatewayPools") == ["gw-main"] and assignment.get("tunnelProtocol") == protocol,
+                f"{site}: unexpected gateway assignment")
+
+
+def snapshot(expected):
     nodes = get("nodes")["items"]
     vm = worker(nodes, set(run("kind", "get", "nodes", "--name", "operator-pair").split()))
     kindnet = get("pods", "-n", "kube-system", "-l", "app=kindnet")["items"]
     require(len(kindnet) == 2 and all(ready(p) for p in kindnet)
             and {p["spec"].get("nodeName") for p in kindnet} == {CONTROL, KIND_WORKER},
             "kindnet must run only on the two kind nodes")
-    for name in ("unbounded-operator", "unbounded-net-controller"):
-        rollout(get("deployment/" + name, "-n", SYSTEM), version)
-    ds = get("daemonset/unbounded-net-node", "-n", SYSTEM)
-    pods = get("pods", "-n", SYSTEM, "-l", "app.kubernetes.io/name=unbounded-net-node")
-    rollout(ds, version, vm, pods["items"])
-    return identity(sites(), nodes), vm
+    objects = get("deployments,daemonsets,statefulsets,replicasets,pods", "-n", SYSTEM)["items"]
+    components = managed(expected, objects)
+    for resource in ("configmap/gantry-config", "configmap/machina-config", "configmap/unbounded-net-config",
+                     "configmap/token-refresher", "service/machina-controller", "service/unbounded-net-controller",
+                     "clusterrolebinding/unbounded-bootstrapper-node-autoapprove"):
+        require(not get(resource, "-n", SYSTEM)["metadata"].get("deletionTimestamp"), f"deleting {resource}")
+    check_gateway()
+    return identity(sites(reconciled=True), nodes), vm, components
 
 
 def network_status(address):
     raw = run("curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "10",
               f"http://{address}:9998/status/json")
     try:
-        return json.loads(raw)
+        status = json.loads(raw)
+        require(isinstance(status, dict), "invalid net-node status")
+        return status
     except ValueError:
         raise RuntimeError("invalid net-node status") from None
 
@@ -199,8 +327,8 @@ def report_gateway(vm):
                   "rx bytes:", tunnel.get("rxBytes"), "tx bytes:", tunnel.get("txBytes"))
 
 
-def check_health_route(ssh):
-    endpoint = str(ip_network(os.environ["PAIR_GATEWAY_CIDR"])[1])
+def check_health_route(ssh, pool="PAIR_GATEWAY_CIDR"):
+    endpoint = str(ip_network(os.environ[pool])[1])
     route = run(*ssh, "ip", "-4", "route", "get", endpoint, timeout=10).split()
     require(any(key == "dev" and value == "unbounded0" for key, value in zip(route, route[1:])),
             "VM gateway health route bypasses unbounded0")
@@ -217,16 +345,53 @@ def check_vm_network(vm):
     gateways = [p for p in status.get("peers") or [] if p.get("peerType") == "gateway"]
     require(gateways, "VM net-node: no gateway peer")
     expected = [p for p in gateways if p.get("name") == GW_NODE and p.get("siteName") == "gateway"]
-    require(expected, "VM net-node: unexpected gateway name or Site")
+    require(len(expected) == 1, "VM net-node: unexpected gateway name or Site")
     connected = [p for p in expected if (p.get("tunnel") or {}).get("interface")]
     require(connected, "VM net-node: missing tunnel interface for dedicated gateway")
     connected = [p for p in connected if p["tunnel"].get("protocol") == "WireGuard"]
     require(connected, "VM net-node: expected WireGuard for the VM gateway assignment")
     for peer in connected:
         health = peer.get("healthCheck") or {}
-        if health.get("enabled") and health.get("status", "").lower() == "up":
+        if health.get("enabled") is True and health.get("status", "").lower() == "up":
             return
     raise RuntimeError("VM net-node: dedicated gateway health check is not up")
+
+
+def healthy(vm, worker_ssh, gateway_ssh):
+    try:
+        check_health_route(worker_ssh)
+        check_health_route(gateway_ssh, "PAIR_WORKER_CIDR")
+        check_vm_network(vm)
+        status = network_status(GW_IP)
+        info = status.get("nodeInfo") or {}
+        peers = [p for p in status.get("peers") or [] if p.get("name") in (vm, vm + "/assignment/gw-main")
+                 and p.get("siteName") == "default" and (p.get("tunnel") or {}).get("protocol") == "WireGuard"]
+        require(info.get("name") == GW_NODE and info.get("siteName") == "gateway"
+                and info.get("isGateway") is True and len(peers) == 1, "unexpected gateway or reverse peer")
+        health = peers[0].get("healthCheck") or {}
+        return (bool(peers[0]["tunnel"].get("interface")) and health.get("enabled") is True
+                and health.get("status", "").lower() == "up")
+    except (RuntimeError, AttributeError, TypeError):
+        # A missing or malformed status is not a healthy sample.
+        return False
+
+
+def health_streak(samples):
+    streak = 0
+    for ok in samples:
+        streak = streak + 1 if ok else 0
+    return streak
+
+
+def wait_healthy(vm, worker_ssh, gateway_ssh):
+    deadline = time.monotonic() + 600
+    samples = []
+    while time.monotonic() < deadline:
+        samples.append(healthy(vm, worker_ssh, gateway_ssh))
+        if health_streak(samples) >= 3 and time.monotonic() <= deadline:
+            return
+        time.sleep(5)
+    raise RuntimeError("bidirectional overlay health did not stabilize in ten minutes")
 
 
 def probe(phase, remote_ip, service_ip):
@@ -248,7 +413,7 @@ exit "$rc"
 """, "probe", service_ip, remote_ip, phase]
 
 
-def workloads(phase, vm, ssh):
+def workloads(phase, vm):
     # Fresh Pods per phase ensure both nodes can still set up Pod networking.
     for role, node, command in (
         ("server", CONTROL, ["sh", "-ec", f"mkdir /www; echo {phase} > /www/index.html; exec httpd -f -p 8080 -h /www"]),
@@ -282,12 +447,6 @@ def workloads(phase, vm, ssh):
                 f"invalid {role} placement, Pod IP or readiness")
         if role == "server":
             remote_ip = live["status"]["podIP"]
-
-    def gateway_ready():
-        check_health_route(ssh)
-        check_vm_network(vm)
-
-    wait(gateway_ready, seconds=600)
 
 
 def install(cli, config):
@@ -339,37 +498,79 @@ def install(cli, config):
             "--timeout=300s", timeout=310)
 
 
+def qualify(phase: str) -> dict:
+    import guest_upgrade as guest
+
+    start = time.monotonic()
+    root = Path(os.environ["RUNNER_TEMP"]) / "verified"
+    plan = json.loads((root / "plan.json").read_text())
+    tag, worker_tag, gateway_tag = versions(phase)
+    releases = plan["releases"]
+    expected = release_inventory(root / tag, releases[tag])
+    remote = {role: guest.ssh(role) for role in ("worker", "gateway")}
+
+    def observe():
+        current, vm, components = snapshot(expected)
+        agents = {role: guest.active(remote[role], version, releases[version]["assets"][AGENT])
+                  for role, version in (("worker", worker_tag), ("gateway", gateway_tag))}
+        return current, vm, components, agents
+
+    current, vm, _, _ = wait(observe, seconds=600)
+    workloads(phase, vm)
+    wait_healthy(vm, remote["worker"], remote["gateway"])
+    after, _, components, agents = observe()
+    check_identity(current, after)
+    return {"phase": phase, "identity": current, "components": components, "agents": agents,
+            "seconds": round(time.monotonic() - start, 3)}
+
+
 def main():
+    from guest_upgrade import upgrade_guest
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["install", "before", "upgrade", "after"])
+    parser.add_argument("phase", choices=["install", *PHASES])
     phase = parser.parse_args().phase
     root = Path(os.environ["RUNNER_TEMP"])
+    staged = root / "verified"
+    source, target = os.environ["PAIR_SOURCE"], os.environ["PAIR_TARGET"]
     config = os.environ["KUBECONFIG"]
     require(config and os.pathsep not in config and kubectl("config", "current-context") == "kind-operator-pair",
             "expected dedicated kind-operator-pair kubeconfig")
     version = json.loads(kubectl("version", "-o", "json"))["serverVersion"]["gitVersion"]
-    require(version.startswith("v1.35."), "expected Kubernetes 1.35")
+    require(version == os.environ["PAIR_KUBERNETES"], "unexpected Kubernetes patch")
+    check_digest(staged / "plan.json", "sha256:" + os.environ["PLAN_DIGEST"])
+    plan = json.loads((staged / "plan.json").read_text())
+    rows = [row for row in plan["include"] if row["source"] == source and row["target"] == target
+            and row["kubernetes"] == version and row["platform"] == "linux-amd64"]
+    require(len(rows) == 1, "pair not in verified plan")
     state = root / "operator-pair.json"
     if phase == "install":
-        install(root / SOURCE / "kubectl-unbounded", config)
+        install(staged / source / "kubectl-unbounded", config)
         return
-    if phase == "upgrade":
-        check_identity(json.loads(state.read_text()), wait(lambda: snapshot(SOURCE), seconds=600)[0])
-        run(root / TARGET / "kubectl-unbounded", "install", "--kubeconfig", config,
+    if phase == "source":
+        require(not state.exists(), "unexpected prior checkpoint")
+        result = {"schema_version": 1, **rows[0], "plan_digest": os.environ["PLAN_DIGEST"],
+                  "sha": plan["releases"][target]["sha"], "job_url": os.environ["PAIR_JOB_URL"],
+                  "checkpoints": []}
+    else:
+        result = json.loads(state.read_text())
+        require(result["plan_digest"] == os.environ["PLAN_DIGEST"] and result["source"] == source
+                and result["kubernetes"] == version and result["job_url"] == os.environ["PAIR_JOB_URL"]
+                and [c["phase"] for c in result["checkpoints"]] == list(PHASES[:PHASES.index(phase)]),
+                "unexpected checkpoint sequence")
+    if phase == "managed":
+        run(staged / target / "kubectl-unbounded", "install", "--kubeconfig", config,
             "--timeout=600s", timeout=630)
-        return
-    tag = SOURCE if phase == "before" else TARGET
-    current, vm = wait(lambda: snapshot(tag), seconds=600)
-    if phase == "after":
-        check_identity(json.loads(state.read_text()), current)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent" / "e2e-kind"))
-    import e2e as harness
-
-    workloads(phase, vm, ["ssh", *harness.SSH_OPTS, harness.SSH_TARGET])
-    check_identity(current, wait(lambda: snapshot(tag), seconds=600)[0])
-    if phase == "before":
-        state.write_text(json.dumps(current))
-    print(f"{phase}: {tag} qualified on Kubernetes {version}, worker {vm}")
+    elif phase in ("worker", "complete"):
+        binary = staged / target / AGENT
+        check_digest(binary, plan["releases"][target]["assets"][AGENT])
+        upgrade_guest("worker" if phase == "worker" else "gateway", binary)
+    checkpoint = qualify(phase)
+    if result["checkpoints"]:
+        check_identity(result["checkpoints"][0]["identity"], checkpoint["identity"])
+    result["checkpoints"].append(checkpoint)
+    state.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n")
+    print(f"{phase} qualified on Kubernetes {version}")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,9 @@ class WorkerTest(unittest.TestCase):
                 pair_worker.guest_pool(invalid, "10.244.5.0/24")
 
     def setUp(self):
+        env = patch.dict(os.environ, PAIR_SOURCE="v0.30.0")
+        env.start()
+        self.addCleanup(env.stop)
         folder = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
         self.addCleanup(folder.cleanup)
         self.config = Path(folder.name) / "config"
@@ -43,13 +46,13 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(Path(args[args.index("--kubeconfig") + 1]).read_text(), "rewritten")
                 return script
 
-        with patch.object(pair_worker, "run", run):
+        with patch.object(pair_worker, "run", run), patch.dict(os.environ, PAIR_SOURCE="v0.29.0"):
             pair_worker.bootstrap("cli", self.config, endpoint, ["ssh", "ubuntu@192.168.100.10"])
         self.assertEqual(self.config.read_text(), "original")
         self.assertEqual(list(self.config.parent.iterdir()), [self.config])
         render, ssh = commands[-2:]
         args = render[0]
-        for flag, expected in (("--agent-version", "v0.30.0"), ("--site", "default"),
+        for flag, expected in (("--agent-version", "v0.29.0"), ("--site", "default"),
                                ("--node-ip", "192.168.100.10")):
             self.assertEqual(args[args.index(flag) + 1], expected)
         self.assertNotIn("private data", str(ssh[0]))

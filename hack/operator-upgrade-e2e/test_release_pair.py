@@ -18,14 +18,15 @@ def node(name, ip, site, pool):
         "metadata": {"name": name, "labels": labels, "uid": name + "-uid"},
         "spec": {"podCIDR": pool},
         "status": {"conditions": [{"type": "Ready", "status": "True"}],
-                   "nodeInfo": {"kubeletVersion": "v1.35.2"},
+                   "nodeInfo": {"kubeletVersion": "v1.35.0"},
                    "addresses": [{"type": "InternalIP", "address": ip}]},
     }
 
 
 class QualificationTest(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(pair.os.environ, PAIR_GATEWAY_CIDR="10.244.3.0/24", PAIR_WORKER_CIDR="10.244.2.0/24")
+        env = patch.dict(pair.os.environ, PAIR_KUBERNETES="v1.35.0",
+                         PAIR_GATEWAY_CIDR="10.244.3.0/24", PAIR_WORKER_CIDR="10.244.2.0/24")
         env.start()
         self.addCleanup(env.stop)
         self.cp = node("operator-pair-control-plane", "192.168.100.2", "cluster", "10.244.0.0/24")
@@ -89,6 +90,34 @@ class QualificationTest(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         pair.sites()
 
+    def test_site_must_have_current_enabled_component_conditions(self):
+        conditions = [{"type": key, "status": "True", "reason": "Reconciled", "observedGeneration": 2}
+                      for key in ("NetReady", "MachinaReady", "TokenRefresherReady", "GantryReady")]
+        sites = [{"metadata": {"uid": str(i), "generation": 2},
+                  "spec": {"manageCniPlugin": bool(i), "podCidrAssignments": [
+                      {"assignmentEnabled": False, "cidrBlocks": [pool]}]}, "status": {"conditions": conditions}}
+                 for i, pool in enumerate(("10.244.0.0/23", "10.244.2.0/24", "10.244.3.0/24"))]
+        with patch.object(pair, "get", side_effect=sites):
+            self.assertEqual(pair.sites(True), {"cluster": "0", "default": "1", "gateway": "2"})
+        for change in ({"observedGeneration": 1}, {"reason": "Disabled"}, {"status": "False"}):
+            with (patch.dict(conditions[-1], change), patch.object(pair, "get", side_effect=sites),
+                  self.assertRaises(RuntimeError)):
+                pair.sites(True)
+
+    def test_reconciled_gateway_requires_peering_and_actual_assigned_node(self):
+        pool = {"spec": {"type": "Internal"}, "status": {"nodes": [
+            {"name": pair.GW_NODE, "internalIPs": [pair.GW_IP], "podCIDRs": ["10.244.3.0/24"]}]}}
+        peering = {"spec": {"sites": ["cluster", "default", "gateway"], "meshNodes": False}}
+        assignments = [{"spec": {"gatewayPools": ["gw-main"], "tunnelProtocol": p}} for p in ("None", "WireGuard")]
+        with patch.object(pair, "get", side_effect=[pool, peering, *assignments]):
+            pair.check_gateway()
+        for obj, changes in ((pool["status"]["nodes"][0], {"name": "other"}),
+                             (peering["spec"], {"meshNodes": True}),
+                             (assignments[-1]["spec"], {"tunnelProtocol": "None"})):
+            with (patch.dict(obj, changes), patch.object(pair, "get", side_effect=[pool, peering, *assignments]),
+                  self.assertRaises(RuntimeError)):
+                pair.check_gateway()
+
     def test_install_uses_private_bridge_gateway_without_external_ip_or_replacing_kindnet(self):
         with (patch.object(pair, "get", return_value={"items": [self.extra, self.cp]}),
               patch.object(pair, "sites"), patch.object(pair, "run") as run):
@@ -120,6 +149,8 @@ class QualificationTest(unittest.TestCase):
 
     def test_identity_survives_upgrade_not_replacement(self):
         before = pair.identity(self.sites, [self.cp, self.vm])
+        with patch.dict(self.vm["spec"], podCIDR="10.244.6.0/24"), self.assertRaises(RuntimeError):
+            pair.check_identity(before, pair.identity(self.sites, [self.cp, self.vm]))
         pair.check_identity(before, pair.identity(self.sites, [self.cp, self.vm]))
         with self.assertRaises(RuntimeError):
             pair.check_identity(before, pair.identity(dict(self.sites, default="new"), [self.cp, self.vm]))
@@ -141,38 +172,114 @@ class QualificationTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"Pod CIDR.*10\.244\.3\.0/24"):
                 pair.worker(self.nodes, self.kinds)
 
+    def test_stages_preserve_old_agents_until_their_turn(self):
+        with patch.dict(pair.os.environ, PAIR_SOURCE="S", PAIR_TARGET="T"):
+            self.assertEqual([pair.versions(p) for p in ("source", "managed", "worker", "complete")],
+                             [("S", "S", "S"), ("T", "S", "S"), ("T", "T", "S"), ("T", "T", "T")])
+
+    def test_reverse_down_unavailable_or_wrong_route_resets_streak(self):
+        peer = {"name": "agent-e2e/assignment/gw-main", "siteName": "default",
+                "tunnel": {"protocol": "WireGuard", "interface": "wg51821"},
+                "healthCheck": {"enabled": True, "status": "Up"}}
+        gateway = {"nodeInfo": {"name": pair.GW_NODE, "siteName": "gateway", "isGateway": True},
+                   "peers": [peer]}
+        for bad in (RuntimeError("unavailable"), None, dict(gateway, peers=[dict(peer, healthCheck={
+                "enabled": True, "status": "Down"})])):
+            with (patch.object(pair, "network_status", side_effect=[gateway, gateway, bad, gateway, gateway]),
+                  patch.object(pair, "check_vm_network"), patch.object(pair, "check_health_route")):
+                samples = [pair.healthy("agent-e2e", ["worker"], ["gateway"]) for _ in range(5)]
+                self.assertEqual(samples, [True, True, False, True, True])
+                self.assertEqual(pair.health_streak(samples), 2)
+        with patch.object(pair, "run", return_value="10.244.2.1 dev ens3"), self.assertRaises(RuntimeError):
+            pair.check_health_route(["gateway"], "PAIR_WORKER_CIDR")
+
+    def test_streak_requires_three_polls_and_times_out(self):
+        now = [0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with patch.object(pair.time, "monotonic", lambda: now[0]), patch.object(pair.time, "sleep", sleep):
+            with patch.object(pair, "healthy", side_effect=[True, True, False, True, True, True]):
+                pair.wait_healthy("vm", [], [])
+                self.assertEqual(now[0], 25)
+            with patch.object(pair, "healthy", return_value=False), self.assertRaises(RuntimeError):
+                pair.wait_healthy("vm", [], [])
+            self.assertEqual(now[0], 625)
+
+    def test_oci_index_allows_only_pinned_linux_amd64_child(self):
+        amd, arm = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+        image = {"reference": "ghcr.io/azure/gantry:v0.32.0", "digest": "sha256:" + "3" * 64,
+                 "mediaType": "application/vnd.oci.image.index.v1+json", "amd64": arm}
+        index = {"manifests": [{"platform": {"os": "linux", "architecture": arch}, "digest": sha}
+                               for arch, sha in (("amd64", amd), ("arm64", arm))]}
+        with patch.object(pair, "run", return_value=json.dumps(index)):
+            self.assertEqual(pair.running_digest(image, amd), amd)
+            with self.assertRaises(RuntimeError):
+                pair.running_digest(image, arm)
+
+    def test_missing_component_or_wrong_running_digest_fails(self):
+        ref, digest = "ghcr.io/azure/machina:v0.32.0", "sha256:" + "1" * 64
+        template = {"containers": [{"name": "machina-controller", "image": ref}]}
+        obj = {"kind": "Deployment", "metadata": {"name": "machina-controller", "uid": "d", "generation": 1},
+               "spec": {"replicas": 1, "template": {"spec": template}},
+               "status": dict(observedGeneration=1, replicas=1, updatedReplicas=1, readyReplicas=1, availableReplicas=1)}
+        rs = {"kind": "ReplicaSet", "metadata": {"uid": "rs", "ownerReferences": [{"controller": True, "uid": "d"}]}}
+        status = {"name": "machina-controller", "imageID": "ghcr.io/azure/machina@" + digest,
+                  "ready": True, "state": {"running": {}}}
+        pod = {"kind": "Pod", "metadata": {"ownerReferences": [{"controller": True, "uid": "rs"}]},
+               "spec": template, "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                                              "containerStatuses": [status]}}
+        inventory = pair.inventory([obj], [{"reference": ref, "digest": digest}], {"machina-controller"})
+        with self.assertRaises(RuntimeError):
+            pair.inventory([obj], [], {"machina-controller"})
+        with self.assertRaises(RuntimeError):
+            pair.managed(inventory, [rs, pod])
+        result = pair.managed(inventory, [obj, rs, pod])
+        self.assertIn(digest, json.dumps(result))
+        with (patch.dict(status, imageID="sha256:" + "2" * 64), self.assertRaises(RuntimeError)):
+            pair.managed(inventory, [obj, rs, pod])
+
     def test_old_or_incomplete_deployment_cannot_pass(self):
         template = {"containers": [{"name": "controller", "image": "ghcr.io/azure/unbounded-operator:v0.32.0"}]}
-        deployment = {"metadata": {"generation": 3, "name": "unbounded-operator"},
+        deployment = {"kind": "Deployment", "metadata": {"generation": 3, "name": "unbounded-operator"},
                       "spec": {"template": {"spec": template}, "replicas": 2},
                       "status": {"observedGeneration": 3, "replicas": 2, "updatedReplicas": 2,
                                  "availableReplicas": 2, "readyReplicas": 2}}
-        pair.rollout(deployment, "v0.32.0")
+        images = {"controller": "ghcr.io/azure/unbounded-operator:v0.32.0"}
+        pair.rollout(deployment, images)
         with self.assertRaises(RuntimeError):
-            pair.rollout(deployment, "v0.30.0")
+            pair.rollout(deployment, {"controller": "ghcr.io/azure/unbounded-operator:v0.30.0"})
         for key, bad in (("observedGeneration", 2), ("updatedReplicas", 1), ("replicas", 3),
                          ("availableReplicas", 1), ("readyReplicas", 1)):
             with self.assertRaises(RuntimeError):
-                pair.rollout(dict(deployment, status={**deployment["status"], key: bad}), "v0.32.0")
+                pair.rollout(dict(deployment, status={**deployment["status"], key: bad}), images)
 
     def test_net_node_requires_ready_owned_worker_pod(self):
         spec = {"containers": [{"name": "node", "image": "ghcr.io/azure/unbounded-net-node:v0.32.0"}]}
-        ds = {"metadata": {"generation": 1, "uid": "ds", "name": "unbounded-net-node"},
+        ds = {"kind": "DaemonSet", "metadata": {"generation": 1, "uid": "ds", "name": "unbounded-net-node"},
               "spec": {"template": {"spec": spec}},
               "status": {"observedGeneration": 1, "desiredNumberScheduled": 4,
                          "updatedNumberScheduled": 4, "numberReady": 4, "numberAvailable": 4,
                          "currentNumberScheduled": 4}}
-        pod = {"metadata": {"ownerReferences": [{"uid": "ds", "controller": True}]},
-               "spec": dict(spec, nodeName="agent-e2e"),
-               "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
-        pair.rollout(ds, "v0.32.0", "agent-e2e", [pod])
+        digest = "sha256:" + "a" * 64
+        inventory = pair.inventory([ds], [{"reference": spec["containers"][0]["image"], "digest": digest}],
+                                   {"unbounded-net-node"})
+        pods = [{"kind": "Pod", "metadata": {"ownerReferences": [{"uid": "ds", "controller": True}]},
+                 "spec": dict(spec, nodeName=name),
+                 "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                            "containerStatuses": [{"name": "node", "ready": True, "imageID": digest,
+                                                   "state": {"running": {}}}]}}
+                for name in [pair.CONTROL, pair.KIND_WORKER, pair.GW_NODE, "operator-pair-vm"]]
+        pod = pods[-1]
+        pair.managed(inventory, [ds, *pods])
         for bad in [dict(pod, metadata={}), dict(pod, status={}),
                     dict(pod, spec=dict(spec, nodeName="operator-pair-control-plane"))]:
             with self.assertRaises(RuntimeError):
-                pair.rollout(ds, "v0.32.0", "agent-e2e", [bad])
+                pair.managed(inventory, [ds, *pods[:-1], bad])
         ds["status"]["updatedNumberScheduled"] = 1
         with self.assertRaises(RuntimeError):
-            pair.rollout(ds, "v0.32.0", "agent-e2e", [pod])
+            pair.managed(inventory, [ds, *pods])
 
     def test_both_phases_require_vm_agent_gateway_and_installed_routes_even_with_working_dns_http(self):
         peer = {"name": "operator-pair-gateway", "peerType": "gateway",
@@ -189,7 +296,7 @@ class QualificationTest(unittest.TestCase):
                     "status": {"podIP": "10.244.0.9" if server else "10.244.2.9",
                                "conditions": [{"type": "Ready", "status": "True"}]}}
 
-        for phase in ("before", "after"):
+        for phase in ("source", "managed", "worker", "complete"):
             def run(*args, **kwargs):
                 if args[0] == "ssh":
                     self.assertEqual(args[-1], "10.244.3.1")
@@ -207,11 +314,12 @@ class QualificationTest(unittest.TestCase):
                 with (self.subTest(phase=phase, changes=changes), patch.object(pair, "run", run),
                       patch.object(pair, "get", get), patch.object(pair, "wait", lambda check, seconds: check()),
                       patch.object(pair, "kubectl", return_value="")):
+                    pair.workloads(phase, "agent-e2e")
                     if changes:
                         with self.assertRaises(RuntimeError):
-                            pair.workloads(phase, "agent-e2e", ["ssh", "vm"])
+                            pair.check_vm_network("agent-e2e")
                     else:
-                        pair.workloads(phase, "agent-e2e", ["ssh", "vm"])
+                        pair.check_vm_network("agent-e2e")
 
     def test_gateway_failure_distinguishes_missing_interface_and_health_without_dumping_status(self):
         peer = {"name": "operator-pair-gateway", "peerType": "gateway", "siteName": "gateway",
@@ -277,4 +385,4 @@ wget() {{ test "$4" = http://10.244.0.9:8080/ && echo '{body}'; }}
                    "status": {"podIP": pod_ip, "conditions": [{"type": "Ready", "status": "True"}]}}
             with (patch.object(pair, "kubectl"), patch.object(pair, "get", side_effect=[pod]),
                   self.assertRaises(RuntimeError)):
-                pair.workloads("before", "agent-e2e", ["ssh", "vm"])
+                pair.workloads("source", "agent-e2e")

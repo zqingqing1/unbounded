@@ -35,9 +35,16 @@ jobs:
 
   upgrade:
     needs: verify
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
+      PAIR_SOURCE: v0.30.0
+      PAIR_TARGET: v0.32.0
+      PAIR_KUBERNETES: v1.35.0
+      PLAN_DIGEST: ${{ needs.verify.outputs.digest }}
       KIND_CLUSTER_NAME: operator-pair
       VM_NAME: operator-pair-vm
       VM_SUBNET: "192.168.100"
@@ -53,13 +60,21 @@ jobs:
           name: verified-releases
           path: ${{ runner.temp }}/verified
 
+      - name: Identify trial job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          url=$(gh api "$jobs" --paginate --jq '.jobs[] | select(.name == "upgrade") | .html_url')
+          [[ "$url" =~ ^https://github.com/[^/]+/[^/]+/actions/runs/[0-9]+/job/[0-9]+$ ]]
+          echo "PAIR_JOB_URL=$url" >> "$GITHUB_ENV"
+
       - name: Prepare dedicated kubeconfig and verified CLIs
         id: inputs
         shell: bash
-        env:
-          PLAN_DIGEST: ${{ needs.verify.outputs.digest }}
         run: |
           set -euo pipefail
+          python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
           umask 077
           {
             echo "KUBECONFIG=$RUNNER_TEMP/operator-pair.kubeconfig"
@@ -67,11 +82,8 @@ jobs:
             echo "VM_DIR=$RUNNER_TEMP/operator-pair-vm"
           } >> "$GITHUB_ENV"
           root="$RUNNER_TEMP/verified"
-          python3 hack/operator-upgrade-e2e/compatibility.py unpack "$root" "$PLAN_DIGEST" v0.30.0 v0.32.0
-          for tag in v0.30.0 v0.32.0; do
-            ln -s "$root/$tag" "$RUNNER_TEMP/$tag"
-          done
-          image=$(jq -er '.include[] | select(.source == "v0.30.0" and .kubernetes == "v1.35.0") | .node_image' "$root/plan.json")
+          python3 hack/operator-upgrade-e2e/compatibility.py unpack "$root" "$PLAN_DIGEST" "$PAIR_SOURCE" "$PAIR_TARGET"
+          image=$(jq -er '.include[] | select(.source == env.PAIR_SOURCE and .target == env.PAIR_TARGET and .kubernetes == env.PAIR_KUBERNETES and .platform == "linux-amd64") | .node_image' "$root/plan.json")
           echo "node_image=$image" >> "$GITHUB_OUTPUT"
 
       - name: Configure a non-gateway kind worker for the second operator replica
@@ -132,10 +144,10 @@ jobs:
           pid=$(cat "$VM_DIR/$VM_NAME.pid")
           test -n "$(find "/proc/$pid/fd" -lname 'anon_inode:*kvm-vm*' -print -quit)"
 
-      - name: Install v0.30.0 and initialize Sites
+      - name: Install source and initialize Sites
         run: python3 hack/operator-upgrade-e2e/release_pair.py install
 
-      - name: Join Ubuntu worker with the v0.30.0 agent
+      - name: Join Ubuntu worker with source agent
         timeout-minutes: 35
         run: python3 hack/operator-upgrade-e2e/pair_worker.py
 
@@ -146,74 +158,27 @@ jobs:
           VM_DIR: ${{ runner.temp }}/operator-pair-gateway
         run: python3 hack/operator-upgrade-e2e/pair_worker.py
 
-      - name: Prepare bounded peer health sampling
-        run: |
-          cat > "$RUNNER_TEMP/observe-pair.py" <<'PY'
-          import os, sys, time
-          import release_pair as pair
-
-          start = time.monotonic()
-          for tick in range(61):
-              time.sleep(max(0, start + tick * 5 - time.monotonic()))
-              for direction, address, remote in (
-                  ("worker", pair.VM_IP, pair.GW_NODE),
-                  ("gateway", pair.GW_IP, os.environ["VM_NAME"]),
-              ):
-                  try:
-                      peers = pair.network_status(address).get("peers") or []
-                      matches = [p for p in peers if p.get("name") in (remote, remote + "/assignment/gw-main")
-                                 and (p.get("tunnel") or {}).get("protocol") == "WireGuard"]
-                      if len(matches) != 1:
-                          print("peer-sample", sys.argv[1], tick, direction, "matches", len(matches))
-                          continue
-                      health = matches[0].get("healthCheck") or {}
-                      tunnel = matches[0]["tunnel"]
-                      print("peer-sample", sys.argv[1], tick, direction, health.get("status"),
-                            "age", health.get("uptime"), "rtt", health.get("rtt"),
-                            "rx", tunnel.get("rxBytes"), "tx", tunnel.get("txBytes"))
-                  except RuntimeError:
-                      print("peer-sample", sys.argv[1], tick, direction, "unavailable")
-          PY
-
       - name: Qualify source
         id: source
-        run: |
-          PYTHONPATH=hack/operator-upgrade-e2e timeout 305s python3 -u "$RUNNER_TEMP/observe-pair.py" before &
-          observer=$!
-          python3 hack/operator-upgrade-e2e/release_pair.py before
-          wait "$observer" || echo "Source sampling incomplete"
+        run: python3 hack/operator-upgrade-e2e/release_pair.py source
 
-      - name: Record source gateway health and routes
-        run: |
-          PYTHONPATH=hack/agent/e2e-kind:hack/operator-upgrade-e2e python3 - <<'PY'
-          import os, e2e, release_pair as pair
-          pair.report_gateway(os.environ["VM_NAME"])
-          gateway = ["ssh", *e2e.SSH_OPTS[:-1], f"{os.environ['RUNNER_TEMP']}/{pair.GW_NODE}/ssh/id_ed25519",
-                     f"{e2e.VM_SSH_USER}@{pair.GW_IP}"]
-          for prefix, pool in [(gateway, os.environ["PAIR_WORKER_CIDR"]),
-                               (["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], os.environ["PAIR_GATEWAY_CIDR"])]:
-              try:
-                  print(pair.run(*prefix, "ip", "-4", "route", "get", str(pair.ip_network(pool)[1]), timeout=10))
-              except RuntimeError:
-                  print("Health endpoint route unavailable")
-          PY
+      - name: Qualify managed upgrade with both source agents
+        id: managed
+        run: python3 hack/operator-upgrade-e2e/release_pair.py managed
 
-      - name: Upgrade operator to v0.32.0
-        run: python3 hack/operator-upgrade-e2e/release_pair.py upgrade
+      - name: Qualify worker agent upgrade
+        id: worker
+        run: python3 hack/operator-upgrade-e2e/release_pair.py worker
 
-      - name: Qualify target
-        id: target
-        run: |
-          PYTHONPATH=hack/operator-upgrade-e2e timeout 305s python3 -u "$RUNNER_TEMP/observe-pair.py" after &
-          observer=$!
-          python3 hack/operator-upgrade-e2e/release_pair.py after
-          wait "$observer" || echo "Target sampling incomplete"
+      - name: Qualify gateway agent upgrade
+        id: complete
+        run: python3 hack/operator-upgrade-e2e/release_pair.py complete
 
       - name: Diagnose failed qualification scheduling and routes
-        if: failure() && (steps.source.outcome == 'failure' || steps.target.outcome == 'failure')
+        if: failure() && steps.source.outcome != 'skipped'
         timeout-minutes: 2
         env:
-          PHASE: ${{ steps.source.outcome == 'failure' && 'before' || 'after' }}
+          PHASE: ${{ steps.source.outcome == 'failure' && 'source' || steps.managed.outcome == 'failure' && 'managed' || steps.worker.outcome == 'failure' && 'worker' || 'complete' }}
         run: |
           python3 - <<'PY'
           import os, sys
@@ -329,15 +294,6 @@ jobs:
                       print(label, *command, "unavailable")
           PY
 
-      - name: Collect status only, without logs or configuration
-        if: always() && steps.setup.outcome != 'skipped'
-        timeout-minutes: 2
-        run: |
-          {
-            kubectl --request-timeout=10s get nodes || true
-            kubectl --request-timeout=10s get deployments,daemonsets,pods -A || true
-          } > "$RUNNER_TEMP/operator-pair-status.txt" 2>/dev/null
-
       - name: Stop gateway before removing the shared bridge
         if: always() && steps.setup.outcome != 'skipped'
         env:
@@ -355,9 +311,8 @@ jobs:
           python3 hack/agent/e2e-kind/e2e.py cleanup
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
         with:
-          name: operator-pair-status
-          path: ${{ runner.temp }}/operator-pair-status.txt
-          if-no-files-found: ignore
+          name: operator-pair-result
+          path: ${{ runner.temp }}/operator-pair.json
+          if-no-files-found: error
           retention-days: 7

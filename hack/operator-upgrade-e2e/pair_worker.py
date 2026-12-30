@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from release_pair import (CONTROL, CONTROL_POOL, GATEWAY, GW_IP, GW_NODE, KIND_POOL,
-                          SOURCE, VM_IP, INITIAL_GATEWAY_POOL, kubectl, require, run)
+                          VM_IP, INITIAL_GATEWAY_POOL, kubectl, require, run)
 
 
 def guest_pool(cidr, worker_pool=None):
@@ -41,7 +41,7 @@ def bootstrap(cli, config, endpoint, ssh, *, gateway=False):
             "--server", endpoint)
         script = run(cli, "machine", "manual-bootstrap", GW_NODE if gateway else "operator-pair-vm",
                      "--kubeconfig", copy.name, "--site", "gateway" if gateway else "default",
-                     "--agent-version", SOURCE, "--node-ip", GW_IP if gateway else VM_IP, timeout=120)
+                     "--agent-version", os.environ["PAIR_SOURCE"], "--node-ip", GW_IP if gateway else VM_IP, timeout=120)
     require(script.startswith("#!/bin/bash\n") and f'"ApiServer": "{endpoint}"' in script,
             "unexpected bootstrap script or API endpoint")
     run(*ssh, "sudo -n bash -s", stdin=script + "\n", timeout=1200)
@@ -63,7 +63,7 @@ def main():
         run(*ssh, "sysctl", "-n", *[f"net.ipv4.neigh.default.gc_thresh{i}" for i in range(1, 4)])
         route = run(*ssh, "ip", "-4", "route", "get", VM_IP).split()
         require("via" not in route and GW_IP in route, "gateway must reach worker directly on bridge")
-    bootstrap(Path(os.environ["RUNNER_TEMP"]) / SOURCE / "kubectl-unbounded",
+    bootstrap(Path(os.environ["RUNNER_TEMP"]) / "verified" / os.environ["PAIR_SOURCE"] / "kubectl-unbounded",
               os.environ["KUBECONFIG"], harness.kind_api_server_url(),
               ssh, gateway=gateway)
     kubectl("wait", "--for=create", "node/" + harness.VM_NAME, "--timeout=300s", timeout=310)

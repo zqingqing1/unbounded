@@ -70,6 +70,9 @@ class QualificationTest(unittest.TestCase):
         commands = [call.args for call in run.call_args_list]
         self.assertTrue(any("daemonset/kindnet" in cmd and "patch" in cmd for cmd in commands))
         self.assertTrue(any("sites.unbounded-cloud.io/default" in cmd and "patch" in cmd for cmd in commands))
+        self.assertTrue(any("sitegatewaypoolassignments.net.unbounded-cloud.io/default" in cmd
+                            and json.loads(cmd[-1])["spec"]["tunnelProtocol"] == "WireGuard"
+                            for cmd in commands))
         init = next(cmd for cmd in commands if cmd[:3] == ("cli", "site", "init"))
         self.assertIn("--manage-cni-plugin=false", init)
         self.assertEqual(init[init.index("--cluster-pod-cidr") + 1], "10.244.0.0/23")
@@ -143,7 +146,8 @@ class QualificationTest(unittest.TestCase):
 
     def test_both_phases_require_vm_agent_gateway_and_installed_routes_even_with_working_dns_http(self):
         peer = {"name": "operator-pair-control-plane", "peerType": "gateway",
-                "siteName": "cluster", "tunnel": {"interface": "wg51820"}}
+                "siteName": "cluster", "tunnel": {"interface": "wg51820", "protocol": "WireGuard"},
+                "healthCheck": {"enabled": True, "status": "Up"}}
         status = {"nodeInfo": {"name": "agent-e2e", "siteName": "default"},
                   "peers": [peer], "routingTable": {"managedRouteCount": 1}}
 
@@ -164,6 +168,8 @@ class QualificationTest(unittest.TestCase):
                 return json.dumps(data)
 
             for changes in ({}, {"peers": None}, {"peers": [dict(peer, name="other")]},
+                            {"peers": [dict(peer, tunnel={"interface": "geneve0", "protocol": "GENEVE"})]},
+                            {"peers": [dict(peer, healthCheck={"enabled": False})]},
                             {"peers": [dict(peer, healthCheck={"enabled": True, "status": "down"})]},
                             {"nodeInfo": {"name": "other", "siteName": "default"}},
                             {"routingTable": {}}, {"routingTable": {"managedRouteCount": 0}}):
@@ -179,7 +185,7 @@ class QualificationTest(unittest.TestCase):
 
     def test_gateway_failure_distinguishes_missing_interface_and_health_without_dumping_status(self):
         peer = {"name": pair.CONTROL, "peerType": "gateway", "siteName": "cluster",
-                "tunnel": {"interface": "wg0", "publicKey": "not-for-logs"},
+                "tunnel": {"interface": "wg0", "protocol": "WireGuard", "publicKey": "not-for-logs"},
                 "healthCheck": {"enabled": True, "status": "down"}}
         for peers, reason in [([], "no gateway peer"), ([dict(peer, name="other")], "unexpected gateway"),
                               ([dict(peer, tunnel={})], "missing tunnel interface"), ([peer], "health check")]:

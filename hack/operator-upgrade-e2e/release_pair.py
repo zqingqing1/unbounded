@@ -176,13 +176,14 @@ def report_gateway(vm):
         except RuntimeError:
             print(address, "net-node status unavailable")
             continue
-        matches = [p for p in peers if p.get("name") == remote]
+        matches = [p for p in peers if p.get("name") in (remote, remote + "/assignment/gw-main")]
         print(address, "matching peers:", len(matches))
         for peer in matches:
             tunnel = peer.get("tunnel") or {}
             health = peer.get("healthCheck") or {}
             print(address, "protocol:", tunnel.get("protocol"), "interface:", tunnel.get("interface"),
-                  "health enabled:", health.get("enabled"), "state:", health.get("status"))
+                  "health enabled:", health.get("enabled"), "state:", health.get("status"),
+                  "rx bytes:", tunnel.get("rxBytes"), "tx bytes:", tunnel.get("txBytes"))
 
 
 def check_health_route(ssh):
@@ -206,9 +207,11 @@ def check_vm_network(vm):
     require(expected, "VM net-node: unexpected gateway name or Site")
     connected = [p for p in expected if (p.get("tunnel") or {}).get("interface")]
     require(connected, "VM net-node: missing tunnel interface for cluster gateway")
+    connected = [p for p in connected if p["tunnel"].get("protocol") == "WireGuard"]
+    require(connected, "VM net-node: expected WireGuard for the VM gateway assignment")
     for peer in connected:
         health = peer.get("healthCheck") or {}
-        if not health.get("enabled") or health.get("status", "").lower() == "up":
+        if health.get("enabled") and health.get("status", "").lower() == "up":
             return
     raise RuntimeError("VM net-node: cluster gateway health check is not up")
 
@@ -304,6 +307,9 @@ def install(cli, config):
         "metadata": {"name": "vm-bridge"},
         "spec": {"sites": ["cluster", "default"], "meshNodes": False},
     }))
+    # Pin only the remote assignment so both ends use the same cross-site transport.
+    kubectl("patch", "sitegatewaypoolassignments.net.unbounded-cloud.io/default", "--type=merge",
+            "-p", json.dumps({"spec": {"tunnelProtocol": "WireGuard"}}))
     # The CLI creates an External pool, but kind has no routable public gateway.
     kubectl("patch", "gatewaypools.net.unbounded-cloud.io/gw-main", "--type=merge",
             "-p", json.dumps({"spec": {"type": "Internal"}}))

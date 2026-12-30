@@ -150,6 +150,18 @@ class QualificationTest(unittest.TestCase):
                     else:
                         pair.workloads(phase, "agent-e2e")
 
+    def test_gateway_failure_distinguishes_missing_interface_and_health_without_dumping_status(self):
+        peer = {"name": pair.CONTROL, "peerType": "gateway", "siteName": "cluster",
+                "tunnel": {"interface": "wg0", "publicKey": "not-for-logs"},
+                "healthCheck": {"enabled": True, "status": "down"}}
+        for peers, reason in [([], "no gateway peer"), ([dict(peer, name="other")], "unexpected gateway"),
+                              ([dict(peer, tunnel={})], "missing tunnel interface"), ([peer], "health check")]:
+            status = {"nodeInfo": {"name": "vm", "siteName": "default"}, "peers": peers,
+                      "routingTable": {"managedRouteCount": 1}}
+            with patch.object(pair, "run", return_value=json.dumps(status)), self.assertRaisesRegex(RuntimeError, reason) as error:
+                pair.check_vm_network("vm")
+            self.assertNotIn("not-for-logs", str(error.exception))
+
     def test_client_checks_dns_and_http_without_api_server_exec(self):
         import shutil
         import subprocess

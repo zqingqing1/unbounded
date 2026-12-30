@@ -160,13 +160,17 @@ def check_vm_network(vm):
             "net-node status did not identify the VM and Site")
     count = (status.get("routingTable") or {}).get("managedRouteCount", 0)
     require(type(count) is int and count > 0, "VM net-node reports no installed managed routes")
-    for peer in status.get("peers") or []:
+    gateways = [p for p in status.get("peers") or [] if p.get("peerType") == "gateway"]
+    require(gateways, "VM net-node: no gateway peer")
+    expected = [p for p in gateways if p.get("name") == CONTROL and p.get("siteName") == "cluster"]
+    require(expected, "VM net-node: unexpected gateway name or Site")
+    connected = [p for p in expected if (p.get("tunnel") or {}).get("interface")]
+    require(connected, "VM net-node: missing tunnel interface for cluster gateway")
+    for peer in connected:
         health = peer.get("healthCheck") or {}
-        if (peer.get("peerType") == "gateway" and peer.get("name") == CONTROL
-                and peer.get("siteName") == "cluster" and (peer.get("tunnel") or {}).get("interface")
-                and (not health.get("enabled") or health.get("status", "").lower() == "up")):
+        if not health.get("enabled") or health.get("status", "").lower() == "up":
             return
-    raise RuntimeError("VM net-node missing expected gateway peer or reporting it unhealthy")
+    raise RuntimeError("VM net-node: cluster gateway health check is not up")
 
 
 def probe(phase, remote_ip, service_ip):

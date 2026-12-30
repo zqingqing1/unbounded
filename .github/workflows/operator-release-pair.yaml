@@ -146,6 +146,18 @@ jobs:
           except RuntimeError as exc:
               print(str(exc))
 
+          try:
+              pool = pair.get("gatewaypools.net.unbounded-cloud.io/gw-main")
+              members = (pool.get("status") or {}).get("nodes") or []
+              print("Internal gateway:", pool["spec"].get("type") == "Internal",
+                    "members:", len(members),
+                    "control IP present:", any(pair.CONTROL_IP in (n.get("internalIPs") or []) for n in members))
+              for site in ("cluster", "default"):
+                  assignment = pair.get("sitegatewaypoolassignments.net.unbounded-cloud.io/" + site)
+                  print(site, "assigned to gw-main:", "gw-main" in assignment["spec"]["gatewayPools"])
+          except RuntimeError:
+              print("Gateway pool or Site assignment unavailable")
+
           server = pod_ip("server", pair.CONTROL_POOL)
           client = pod_ip("client", pair.VM_POOL)
           for label, prefix, pod, host in [

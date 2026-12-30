@@ -25,6 +25,9 @@ def node(name, ip, site, pool):
 
 class QualificationTest(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(pair.os.environ, PAIR_GATEWAY_CIDR="10.244.3.0/24")
+        env.start()
+        self.addCleanup(env.stop)
         self.cp = node("operator-pair-control-plane", "192.168.100.2", "cluster", "10.244.0.0/24")
         self.extra = node("operator-pair-worker", "192.168.100.3", "cluster", "10.244.1.0/24")
         self.extra["metadata"]["labels"] = {"unbounded-cloud.io/site": "cluster"}
@@ -52,6 +55,16 @@ class QualificationTest(unittest.TestCase):
         del self.gateway["metadata"]["labels"][pair.GATEWAY]
         with self.assertRaises(RuntimeError):
             pair.worker(self.nodes, self.kinds)
+
+    def test_gateway_route_and_identity_follow_pinned_allocation(self):
+        with patch.dict(pair.os.environ, PAIR_GATEWAY_CIDR="10.244.4.0/24"):
+            with self.assertRaisesRegex(RuntimeError, "expected Pod CIDR"):
+                pair.worker(self.nodes, self.kinds)
+            self.gateway["spec"]["podCIDR"] = "10.244.4.0/24"
+            self.assertEqual(pair.worker(self.nodes, self.kinds), "agent-e2e")
+            with patch.object(pair, "run", return_value="10.244.4.1 dev unbounded0") as run:
+                pair.check_health_route(["ssh", "vm"])
+                self.assertEqual(run.call_args.args[-1], "10.244.4.1")
 
     def test_split_cni_rejects_kindnet_on_vm_and_competing_cidr_assignment(self):
         cluster = {"metadata": {"uid": "a"}, "spec": {"manageCniPlugin": False}}

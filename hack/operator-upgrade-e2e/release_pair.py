@@ -17,7 +17,7 @@ SOURCE, TARGET = "v0.30.0", "v0.32.0"
 CONTROL = "operator-pair-control-plane"
 KIND_WORKER = "operator-pair-worker"
 GATEWAY = "unbounded-cloud.io/unbounded-net-gateway"
-GW_NODE, GW_IP, GW_POOL = "operator-pair-gateway", "192.168.100.11", "10.244.3.0/24"
+GW_NODE, GW_IP = "operator-pair-gateway", "192.168.100.11"
 SYSTEM = "unbounded-system"
 VM_IP = "192.168.100.10"
 CONTROL_IP = "192.168.100.2"
@@ -93,7 +93,7 @@ def worker(nodes, containers):
         elif meta["name"] == GW_NODE:
             require(labels.get("unbounded-cloud.io/site") == "gateway"
                     and "node-role.kubernetes.io/control-plane" not in labels, "expected gateway Site VM")
-            check_node(node, "gateway", GW_IP, GW_POOL)
+            check_node(node, "gateway", GW_IP, os.environ["PAIR_GATEWAY_CIDR"])
         else:
             require("node-role.kubernetes.io/control-plane" not in labels
                     and labels.get("unbounded-cloud.io/site") == "default", "expected default Site worker")
@@ -199,7 +199,7 @@ def report_gateway(vm):
 
 
 def check_health_route(ssh):
-    endpoint = str(ip_network(GW_POOL)[1])
+    endpoint = str(ip_network(os.environ["PAIR_GATEWAY_CIDR"])[1])
     route = run(*ssh, "ip", "-4", "route", "get", endpoint, timeout=10).split()
     require(any(key == "dev" and value == "unbounded0" for key, value in zip(route, route[1:])),
             "VM gateway health route bypasses unbounded0")
@@ -314,7 +314,7 @@ def install(cli, config):
         "apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "Site",
         "metadata": {"name": "gateway", "labels": {"unbounded-cloud.io/site": "gateway"}},
         "spec": {"nodeCidrs": [GW_IP + "/32"], "manageCniPlugin": True,
-                 "podCidrAssignments": [{"assignmentEnabled": False, "cidrBlocks": [GW_POOL]}]},
+                 "podCidrAssignments": [{"assignmentEnabled": False, "cidrBlocks": ["10.244.3.0/24"]}]},
     }))
     # All Sites are on-link. Keep their node addresses out of the overlay
     # without creating a direct Pod mesh that bypasses the gateway.

@@ -130,7 +130,7 @@ jobs:
           gateway = ["ssh", *e2e.SSH_OPTS[:-1], f"{os.environ['RUNNER_TEMP']}/{pair.GW_NODE}/ssh/id_ed25519",
                      f"{e2e.VM_SSH_USER}@{pair.GW_IP}"]
           for prefix, pool in [(gateway, pair.VM_POOL),
-                               (["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], pair.GW_POOL)]:
+                               (["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], os.environ["PAIR_GATEWAY_CIDR"])]:
               try:
                   print(pair.run(*prefix, "ip", "-4", "route", "get", str(pair.ip_network(pool)[1]), timeout=10))
               except RuntimeError:
@@ -240,7 +240,7 @@ jobs:
               ("gateway", gateway_ssh, server, pair.VM_IP),
               ("worker", ["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], server, pair.GW_IP),
           ]:
-              pool = pair.GW_POOL if label == "worker" else pair.VM_POOL
+              pool = os.environ["PAIR_GATEWAY_CIDR"] if label == "worker" else pair.VM_POOL
               for command in (["ip", "-4", "route", "get", str(ip_network(pool)[1])],
                               ["sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.wg51821.rp_filter"],
                               ["ip", "-s", "link", "show", "dev", "wg51821"],

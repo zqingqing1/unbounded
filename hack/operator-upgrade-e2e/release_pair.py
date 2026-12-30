@@ -147,14 +147,34 @@ def snapshot(version):
     return identity(sites(), nodes), vm
 
 
+def network_status(address):
+    raw = run("curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "10",
+              f"http://{address}:9998/status/json")
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RuntimeError("invalid net-node status") from None
+
+
+def report_gateway(vm):
+    for address, remote in ((VM_IP, CONTROL), (CONTROL_IP, vm)):
+        try:
+            peers = network_status(address).get("peers") or []
+        except RuntimeError:
+            print(address, "net-node status unavailable")
+            continue
+        matches = [p for p in peers if p.get("name") == remote]
+        print(address, "matching peers:", len(matches))
+        for peer in matches:
+            tunnel = peer.get("tunnel") or {}
+            health = peer.get("healthCheck") or {}
+            print(address, "protocol:", tunnel.get("protocol"), "interface:", tunnel.get("interface"),
+                  "health enabled:", health.get("enabled"), "state:", health.get("status"))
+
+
 def check_vm_network(vm):
     # Query the host-network agent directly, not a controller cache or kindnet.
-    raw = run("curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "10",
-              f"http://{VM_IP}:9998/status/json")
-    try:
-        status = json.loads(raw)
-    except ValueError:
-        raise RuntimeError("invalid VM net-node status") from None
+    status = network_status(VM_IP)
     info = status.get("nodeInfo") or {}
     require(info.get("name") == vm and info.get("siteName") == "default",
             "net-node status did not identify the VM and Site")

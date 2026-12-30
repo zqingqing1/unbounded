@@ -162,6 +162,17 @@ class QualificationTest(unittest.TestCase):
                 pair.check_vm_network("vm")
             self.assertNotIn("not-for-logs", str(error.exception))
 
+    def test_health_diagnostics_compare_both_gateway_ips_without_printing_peer_keys(self):
+        peer = {"name": pair.CONTROL, "peerType": "gateway", "siteName": "cluster",
+                "tunnel": {"protocol": "GENEVE", "publicKey": "not-for-logs"},
+                "healthCheck": {"enabled": True, "status": "down"}}
+        with patch.object(pair, "run", return_value=json.dumps({"peers": [peer]})), \
+                patch("builtins.print") as output:
+            pair.report_gateway("vm")
+        self.assertIn("GENEVE", str(output.call_args_list))
+        self.assertIn("down", str(output.call_args_list))
+        self.assertNotIn("not-for-logs", str(output.call_args_list))
+
     def test_client_checks_dns_and_http_without_api_server_exec(self):
         import shutil
         import subprocess

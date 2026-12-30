@@ -97,6 +97,19 @@ jobs:
         id: source
         run: python3 hack/operator-upgrade-e2e/release_pair.py before
 
+      - name: Record source gateway health and routes
+        run: |
+          PYTHONPATH=hack/agent/e2e-kind:hack/operator-upgrade-e2e python3 - <<'PY'
+          import os, e2e, release_pair as pair
+          pair.report_gateway(os.environ["VM_NAME"])
+          for prefix, pool in [(["docker", "exec", pair.CONTROL], pair.VM_POOL),
+                               (["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], pair.CONTROL_POOL)]:
+              try:
+                  print(pair.run(*prefix, "ip", "-4", "route", "get", str(pair.ip_network(pool)[1]), timeout=10))
+              except RuntimeError:
+                  print("Health endpoint route unavailable")
+          PY
+
       - name: Upgrade operator to v0.32.0
         run: python3 hack/operator-upgrade-e2e/release_pair.py upgrade
 
@@ -140,6 +153,7 @@ jobs:
               pair.require(ip in ip_network(pool), f"unexpected {role} address")
               return str(ip)
 
+          pair.report_gateway(os.environ["VM_NAME"])
           try:
               pair.check_vm_network(os.environ["VM_NAME"])
               print("VM managed routes and gateway peer present")
@@ -164,7 +178,9 @@ jobs:
               ("control", ["docker", "exec", pair.CONTROL], client, pair.VM_IP),
               ("worker", ["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], server, pair.CONTROL_IP),
           ]:
-              for command in (["ip", "-4", "route", "get", pod],
+              pool = pair.VM_POOL if label == "control" else pair.CONTROL_POOL
+              for command in (["ip", "-4", "route", "get", str(ip_network(pool)[1])],
+                              ["ip", "-4", "route", "get", pod],
                               ["ip", "-4", "route", "get", host],
                               ["sysctl", "-n", "net.ipv4.ip_forward"]):
                   if None in command:

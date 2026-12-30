@@ -148,6 +148,12 @@ def containers(spec):
     return {c["name"]: c["image"] for c in spec.get("initContainers", []) + spec["containers"]}
 
 
+def contains_pod_spec(value):
+    if isinstance(value, dict):
+        return "containers" in value or any(contains_pod_spec(child) for child in value.values())
+    return isinstance(value, list) and any(contains_pod_spec(child) for child in value)
+
+
 def inventory(documents, images, expected=STANDARD):
     bom = {i["reference"]: i for i in images}
     result = {}
@@ -155,11 +161,11 @@ def inventory(documents, images, expected=STANDARD):
         if not doc:
             continue
         kind = doc["kind"]
+        if kind == "CustomResourceDefinition":
+            continue  # OpenAPI properties describe fields, not deployed containers.
         if kind not in ("Deployment", "DaemonSet", "StatefulSet", "ReplicaSet",
                         "ReplicationController", "Pod", "Job", "CronJob"):
-            spec = doc.get("spec") or {}
-            require(not kind.endswith("List") and "containers" not in spec
-                    and "containers" not in spec.get("template", {}).get("spec", {}),
+            require(not kind.endswith("List") and not contains_pod_spec(doc.get("spec")),
                     f"unclassified release workload format: {kind}")
             continue
         name = doc["metadata"]["name"]
@@ -349,8 +355,8 @@ def check_service(service, spec, pods, slices):
                     ref = endpoint.get("targetRef") or {}
                     require(ref.get("kind") == "Pod", f"{name}: endpoint does not target a Pod")
                     found.update((ref.get("uid"), ip, p["port"]) for ip in endpoint["addresses"])
-        require(found and found <= backends and (not selector or len(found) == len(pods)),
-                f"{name}: missing or stale ready endpoints")
+        require(found and found <= backends and len(found) == (len(pods) if selector else 1),
+                f"{name}: missing, stale or extra ready endpoints")
 
 
 def check_config(config, manifest, component, consumers):

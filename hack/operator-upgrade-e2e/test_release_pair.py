@@ -68,6 +68,15 @@ class QualificationTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pair.inventory([{"kind": "List", "items": [custom]}], [], set())
 
+    def test_nested_pod_templates_are_workloads_but_crd_schemas_are_not(self):
+        schema = {"openAPIV3Schema": {"properties": {"containers": {"type": "array"}}}}
+        crd = {"kind": "CustomResourceDefinition", "spec": {"versions": [{"schema": schema}]}}
+        self.assertEqual(pair.inventory([crd], [], set()), {})
+        job = {"spec": {"template": {"spec": {"containers": [{"name": "worker", "image": "unknown"}]}}}}
+        for spec in ({"jobTemplate": job}, {"tasks": [{"jobTemplate": job}]}):
+            with self.subTest(spec=spec), self.assertRaises(RuntimeError):
+                pair.inventory([{"kind": "NewScheduler", "spec": spec}], [], set())
+
     def test_service_requires_release_selector_and_owned_ready_endpoint(self):
         spec = {"selector": {"app": "machina-controller"},
                 "ports": [{"name": "metrics", "port": 8080, "targetPort": "metrics", "protocol": "TCP"}]}
@@ -87,8 +96,11 @@ class QualificationTest(unittest.TestCase):
         # Net has no selector: only the elected leader registers a backend.
         del spec["selector"]
         spec["ports"][0]["targetPort"] = 8080
-        standby = dict(pod, metadata={"uid": "standby"})
-        pair.check_service(service, spec, [pod, standby], slices)
+        standby = dict(pod, metadata={"uid": "standby"}, status=dict(pod["status"], podIP="10.244.0.6"))
+        pair.check_service(service, spec, [pod, standby], slices + slices)
+        second = dict(endpoint, addresses=["10.244.0.6"], targetRef={"kind": "Pod", "uid": "standby"})
+        with self.assertRaises(RuntimeError):
+            pair.check_service(service, spec, [pod, standby], slices + [dict(slices[0], endpoints=[second])])
         with self.assertRaises(RuntimeError):
             pair.check_service(service, spec, [pod, standby], [])
 

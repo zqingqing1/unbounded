@@ -172,10 +172,15 @@ def network_status(address):
 def report_gateway(vm):
     for address, remote in ((VM_IP, CONTROL), (CONTROL_IP, vm)):
         try:
-            peers = network_status(address).get("peers") or []
+            status = network_status(address)
         except RuntimeError:
             print(address, "net-node status unavailable")
             continue
+        peers = status.get("peers") or []
+        info = status.get("nodeInfo") or {}
+        print(address, "gateway:", info.get("isGateway"), "site:", info.get("siteName"),
+              "total peers:", len(peers), "error types:",
+              [e.get("type") for e in status.get("nodeErrors") or []])
         matches = [p for p in peers if p.get("name") in (remote, remote + "/assignment/gw-main")]
         print(address, "matching peers:", len(matches))
         for peer in matches:

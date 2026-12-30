@@ -162,15 +162,29 @@ jobs:
 
           try:
               pool = pair.get("gatewaypools.net.unbounded-cloud.io/gw-main")
-              members = (pool.get("status") or {}).get("nodes") or []
+              status = pool.get("status") or {}
+              members = status.get("nodes") or []
               print("Internal gateway:", pool["spec"].get("type") == "Internal",
                     "members:", len(members),
+                    "VM site connected:", "default" in (status.get("connectedSites") or []),
                     "control IP present:", any(pair.CONTROL_IP in (n.get("internalIPs") or []) for n in members))
               for site in ("cluster", "default"):
                   assignment = pair.get("sitegatewaypoolassignments.net.unbounded-cloud.io/" + site)
                   print(site, "assigned to gw-main:", "gw-main" in assignment["spec"]["gatewayPools"])
           except RuntimeError:
               print("Gateway pool or Site assignment unavailable")
+
+          try:
+              slices = pair.get("sitenodeslices.net.unbounded-cloud.io")["items"]
+              workers = [node for item in slices if item.get("siteName") == "default"
+                         for node in item.get("nodes") or [] if node.get("name") == os.environ["VM_NAME"]]
+              print("VM slice entries:", len(workers))
+              for node in workers:
+                  print("VM IP present:", pair.VM_IP in (node.get("internalIPs") or []),
+                        "VM CIDR present:", pair.VM_POOL in (node.get("podCIDRs") or []),
+                        "peer identity present:", bool(node.get("wireGuardPublicKey")))
+          except RuntimeError:
+              print("SiteNodeSlices unavailable")
 
           server = pod_ip("server", pair.CONTROL_POOL)
           client = pod_ip("client", pair.VM_POOL)
@@ -180,8 +194,8 @@ jobs:
           ]:
               pool = pair.VM_POOL if label == "control" else pair.CONTROL_POOL
               for command in (["ip", "-4", "route", "get", str(ip_network(pool)[1])],
-                              ["sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.geneve0.rp_filter"],
-                              ["ip", "-s", "link", "show", "dev", "geneve0"],
+                              ["sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.wg51821.rp_filter"],
+                              ["ip", "-s", "link", "show", "dev", "wg51821"],
                               ["ip", "-4", "route", "get", pod],
                               ["ip", "-4", "route", "get", host],
                               ["sysctl", "-n", "net.ipv4.ip_forward"]):

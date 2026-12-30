@@ -209,9 +209,13 @@ class QualificationTest(unittest.TestCase):
         peer = {"name": pair.CONTROL, "peerType": "gateway", "siteName": "cluster",
                 "tunnel": {"protocol": "GENEVE", "publicKey": "not-for-logs"},
                 "healthCheck": {"enabled": True, "status": "down"}}
-        with patch.object(pair, "run", return_value=json.dumps({"peers": [peer]})), \
+        status = {"peers": [peer], "nodeInfo": {"isGateway": True},
+                  "nodeErrors": [{"type": "RouteError", "message": "private-detail"}]}
+        with patch.object(pair, "run", return_value=json.dumps(status)), \
                 patch("builtins.print") as output:
             pair.report_gateway("vm")
+        self.assertIn("RouteError", str(output.call_args_list))
+        self.assertNotIn("private-detail", str(output.call_args_list))
         self.assertIn("GENEVE", str(output.call_args_list))
         self.assertIn("down", str(output.call_args_list))
         self.assertNotIn("not-for-logs", str(output.call_args_list))

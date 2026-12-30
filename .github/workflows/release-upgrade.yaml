@@ -250,6 +250,10 @@ jobs:
           SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           mode=$(python3 hack/operator-upgrade-e2e/compatibility.py mode "$TAG" "$SHA" "$GITHUB_EVENT_NAME")
+          if [[ "$mode" == draft && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Draft publication requires the workflow from refs/heads/main. Dispatch with --ref main and keep the same release tag input."
+            exit 1
+          fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         if: steps.classify.outputs.mode == 'draft'

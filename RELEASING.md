@@ -407,6 +407,11 @@ racer-vllm, are marked `trivy: false` in the `component-images` matrix.
 
 ### Direct upgrade qualification
 
+Dispatch draft upgrades from `main` (`gh workflow run ... --ref main`),
+including forced publication. For a maintenance release, still pass its
+release tag as the input. This workflow ref restriction does not apply to
+redeploying a published tag.
+
 Every draft, including `rc.N`, maintenance and forced releases, must pass
 direct upgrades from the two previous published stable versions below its
 numeric core. A nonzero patch uses only its own major.minor line. One source

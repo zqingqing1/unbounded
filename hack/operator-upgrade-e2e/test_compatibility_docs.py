@@ -81,6 +81,28 @@ class CompatibilityDocsTest(unittest.TestCase):
             run.assert_called_once()
             self.assertIn("Azure:docs/compatibility-v0.32.0", " ".join(run.call_args.args))
 
+    def test_first_push_and_updated_tree_lease_the_observed_branch_tip(self):
+        env = dict(GITHUB_REPOSITORY="Azure/unbounded", GITHUB_REF="refs/heads/main",
+                   GITHUB_RUN_ID="1", TAG="v0.32.0", SHA="0" * 40, FORCED="false", FROM_MAIN="true")
+        ref = "refs/heads/docs/compatibility-v0.32.0"
+        for previous in ("", "a" * 40):
+            def command(*args):
+                if "ls-remote" in args:
+                    self.assertEqual(args[-2:], ("origin", ref))
+                    return f"{previous}\t{ref}" if previous else ""
+                if "rev-parse" in args:
+                    return "b" * 40
+                if "write-tree" in args:
+                    return "c" * 40
+                return ""
+
+            with self.subTest(previous=previous), tempfile.TemporaryDirectory() as folder, \
+                    patch.dict(os.environ, env), patch.object(docs, "PAGE", Path(folder) / "page.md"), \
+                    patch.object(docs, "run", side_effect=command) as run:
+                docs.propose(fixture())
+                pushes = [call.args[-4:] for call in run.call_args_list if "push" in call.args]
+                self.assertEqual(pushes, [("push", f"--force-with-lease={ref}:{previous}", "origin", f"HEAD:{ref}")])
+
     def test_retry_after_pr_creation_failure_does_not_rewrite_identical_branch(self):
         env = dict(GITHUB_REPOSITORY="Azure/unbounded", GITHUB_REF="refs/heads/main",
                    GITHUB_RUN_ID="1", TAG="v0.32.0", SHA="0" * 40, FORCED="true", FROM_MAIN="false")

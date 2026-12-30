@@ -65,6 +65,19 @@ func TestReleaseRequiresCompatibilityEvenWithoutSoak(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var classify string
+	for _, step := range wf.Jobs["verify"].Steps {
+		if step.ID == "classify" {
+			classify = step.Run
+		}
+	}
+	before, after, guarded := strings.Cut(classify, `if [[ "$mode" == draft && "$GITHUB_REF" != refs/heads/main ]]; then`)
+	if !guarded || !strings.Contains(before, "compatibility.py mode") ||
+		!strings.Contains(after, "::error::") || !strings.Contains(after, "exit 1") ||
+		!strings.Contains(after, `echo "mode=$mode"`) {
+		t.Error("reject non-main drafts before exposing mode, without restricting published rollback or maintenance tags")
+	}
+
 	gate := wf.Jobs["compatibility"]
 	if gate.Uses != "./.github/workflows/operator-release-pair.yaml" ||
 		!strings.Contains(gate.If, "needs.verify.outputs.mode == 'draft'") ||

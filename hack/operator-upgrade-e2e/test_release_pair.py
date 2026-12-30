@@ -10,8 +10,9 @@ import release_pair as pair
 
 def node(name, ip, site, pool):
     labels = {"unbounded-cloud.io/site": site}
-    if site == "cluster":
+    if name == pair.CONTROL:
         labels["node-role.kubernetes.io/control-plane"] = ""
+    if site == "gateway":
         labels["unbounded-cloud.io/unbounded-net-gateway"] = "true"
     return {
         "metadata": {"name": name, "labels": labels, "uid": name + "-uid"},
@@ -29,7 +30,8 @@ class QualificationTest(unittest.TestCase):
         self.extra["metadata"]["labels"] = {"unbounded-cloud.io/site": "cluster"}
         self.vm = node("agent-e2e", "192.168.100.10", "default", "10.244.2.0/24")
         self.kinds = {"operator-pair-control-plane", "operator-pair-worker"}
-        self.nodes = [self.cp, self.extra, self.vm]
+        self.gateway = node("operator-pair-gateway", "192.168.100.11", "gateway", "10.244.3.0/24")
+        self.nodes = [self.cp, self.extra, self.vm, self.gateway]
         self.sites = {"default": "site-a", "cluster": "site-b"}
 
     def test_requires_single_real_ready_worker(self):
@@ -44,8 +46,10 @@ class QualificationTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pair.worker(self.nodes, self.kinds)
 
-    def test_cluster_site_has_a_gateway_for_both_site_assignments(self):
-        del self.cp["metadata"]["labels"]["unbounded-cloud.io/unbounded-net-gateway"]
+    def test_gateway_must_be_the_dedicated_vm_not_kind(self):
+        with patch.dict(self.cp["metadata"]["labels"], {pair.GATEWAY: "true"}), self.assertRaises(RuntimeError):
+            pair.worker(self.nodes, self.kinds)
+        del self.gateway["metadata"]["labels"][pair.GATEWAY]
         with self.assertRaises(RuntimeError):
             pair.worker(self.nodes, self.kinds)
 
@@ -56,9 +60,10 @@ class QualificationTest(unittest.TestCase):
         for cni, allocation in [(True, False), (False, False), (True, True)]:
             remote["spec"]["manageCniPlugin"] = cni
             remote["spec"]["podCidrAssignments"][0]["assignmentEnabled"] = allocation
-            with patch.object(pair, "get", side_effect=[cluster, remote]):
+            gateway = {**remote, "metadata": {"uid": "c"}}
+            with patch.object(pair, "get", side_effect=[cluster, remote, gateway]):
                 if cni and not allocation:
-                    self.assertEqual(pair.sites(), {"cluster": "a", "default": "b"})
+                    self.assertEqual(pair.sites(), {"cluster": "a", "default": "b", "gateway": "c"})
                 else:
                     with self.assertRaises(RuntimeError):
                         pair.sites()
@@ -83,10 +88,13 @@ class QualificationTest(unittest.TestCase):
         self.assertEqual(json.loads(patches[0][-1]), {"spec": {"type": "Internal"}})
         peerings = [json.loads(call.kwargs["stdin"]) for call in run.call_args_list
                     if call.args[:2] == ("kubectl", "create") and "stdin" in call.kwargs]
-        self.assertEqual(len(peerings), 1)
-        self.assertEqual(peerings[0]["kind"], "SitePeering")
-        self.assertCountEqual(peerings[0]["spec"]["sites"], ["cluster", "default"])
-        self.assertIs(peerings[0]["spec"]["meshNodes"], False)
+        gateway, peering = peerings
+        self.assertEqual(gateway["kind"], "Site")
+        self.assertEqual(gateway["spec"]["nodeCidrs"], ["192.168.100.11/32"])
+        self.assertEqual(gateway["spec"]["podCidrAssignments"][0]["cidrBlocks"], ["10.244.3.0/24"])
+        self.assertEqual(peering["kind"], "SitePeering")
+        self.assertCountEqual(peering["spec"]["sites"], ["cluster", "default", "gateway"])
+        self.assertIs(peering["spec"]["meshNodes"], False)
 
     def test_identity_survives_upgrade_not_replacement(self):
         before = pair.identity(self.sites, [self.cp, self.vm])
@@ -129,9 +137,9 @@ class QualificationTest(unittest.TestCase):
         spec = {"containers": [{"name": "node", "image": "ghcr.io/azure/unbounded-net-node:v0.32.0"}]}
         ds = {"metadata": {"generation": 1, "uid": "ds", "name": "unbounded-net-node"},
               "spec": {"template": {"spec": spec}},
-              "status": {"observedGeneration": 1, "desiredNumberScheduled": 3,
-                         "updatedNumberScheduled": 3, "numberReady": 3, "numberAvailable": 3,
-                         "currentNumberScheduled": 3}}
+              "status": {"observedGeneration": 1, "desiredNumberScheduled": 4,
+                         "updatedNumberScheduled": 4, "numberReady": 4, "numberAvailable": 4,
+                         "currentNumberScheduled": 4}}
         pod = {"metadata": {"ownerReferences": [{"uid": "ds", "controller": True}]},
                "spec": dict(spec, nodeName="agent-e2e"),
                "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
@@ -145,8 +153,8 @@ class QualificationTest(unittest.TestCase):
             pair.rollout(ds, "v0.32.0", "agent-e2e", [pod])
 
     def test_both_phases_require_vm_agent_gateway_and_installed_routes_even_with_working_dns_http(self):
-        peer = {"name": "operator-pair-control-plane", "peerType": "gateway",
-                "siteName": "cluster", "tunnel": {"interface": "wg51820", "protocol": "WireGuard"},
+        peer = {"name": "operator-pair-gateway", "peerType": "gateway",
+                "siteName": "gateway", "tunnel": {"interface": "wg51820", "protocol": "WireGuard"},
                 "healthCheck": {"enabled": True, "status": "Up"}}
         status = {"nodeInfo": {"name": "agent-e2e", "siteName": "default"},
                   "peers": [peer], "routingTable": {"managedRouteCount": 1}}
@@ -162,8 +170,8 @@ class QualificationTest(unittest.TestCase):
         for phase in ("before", "after"):
             def run(*args, **kwargs):
                 if args[0] == "ssh":
-                    self.assertEqual(args[-1], "10.244.0.1")
-                    return "10.244.0.1 dev unbounded0 src 10.244.2.1"
+                    self.assertEqual(args[-1], "10.244.3.1")
+                    return "10.244.3.1 dev unbounded0 src 10.244.2.1"
                 self.assertIn("http://192.168.100.10:9998/status/json", args)
                 return json.dumps(data)
 
@@ -184,7 +192,7 @@ class QualificationTest(unittest.TestCase):
                         pair.workloads(phase, "agent-e2e", ["ssh", "vm"])
 
     def test_gateway_failure_distinguishes_missing_interface_and_health_without_dumping_status(self):
-        peer = {"name": pair.CONTROL, "peerType": "gateway", "siteName": "cluster",
+        peer = {"name": "operator-pair-gateway", "peerType": "gateway", "siteName": "gateway",
                 "tunnel": {"interface": "wg0", "protocol": "WireGuard", "publicKey": "not-for-logs"},
                 "healthCheck": {"enabled": True, "status": "down"}}
         for peers, reason in [([], "no gateway peer"), ([dict(peer, name="other")], "unexpected gateway"),
@@ -206,7 +214,7 @@ class QualificationTest(unittest.TestCase):
                     pair.check_health_route(["ssh", "vm"])
 
     def test_health_diagnostics_compare_both_gateway_ips_without_printing_peer_keys(self):
-        peer = {"name": pair.CONTROL, "peerType": "gateway", "siteName": "cluster",
+        peer = {"name": "operator-pair-gateway", "peerType": "gateway", "siteName": "gateway",
                 "tunnel": {"protocol": "GENEVE", "publicKey": "not-for-logs"},
                 "healthCheck": {"enabled": True, "status": "down"}}
         status = {"peers": [peer], "nodeInfo": {"isGateway": True},

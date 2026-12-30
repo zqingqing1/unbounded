@@ -47,6 +47,15 @@ class WorkerTest(unittest.TestCase):
         self.assertNotIn("private data", str(ssh[0]))
         self.assertEqual(ssh[1]["stdin"].strip(), script)
 
+    def test_gateway_bootstrap_uses_its_own_machine_site_and_address(self):
+        endpoint = "https://172.18.0.2:6443"
+        with patch.object(pair_worker, "run", return_value=f'#!/bin/bash\n"ApiServer": "{endpoint}"') as run:
+            pair_worker.bootstrap("cli", self.config, endpoint, ["ssh", "gateway"], gateway=True)
+        args = run.call_args_list[1].args
+        self.assertEqual(args[3], "operator-pair-gateway")
+        self.assertEqual(args[args.index("--site") + 1], "gateway")
+        self.assertEqual(args[args.index("--node-ip") + 1], "192.168.100.11")
+
     def test_refuse_to_send_loopback_config_or_unexpected_output(self):
         for output in ("#!/bin/bash\n# https://127.0.0.1:6443", "", "error https://172.18.0.2:6443"):
             with self.subTest(output=output), patch.object(pair_worker, "run", return_value=output) as run:

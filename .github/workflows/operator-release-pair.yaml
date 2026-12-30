@@ -86,12 +86,37 @@ jobs:
           pid=$(cat "$VM_DIR/$VM_NAME.pid")
           test -n "$(find "/proc/$pid/fd" -lname 'anon_inode:*kvm-vm*' -print -quit)"
 
+      - name: Launch dedicated gateway on the existing bridge
+        env:
+          VM_NAME: operator-pair-gateway
+          VM_IP: "192.168.100.11"
+          VM_DIR: ${{ runner.temp }}/operator-pair-gateway
+          VM_MEMORY: "3072"
+          TAP_NAME: tap-pair-gw
+        run: |
+          free -m
+          df -h "$RUNNER_TEMP"
+          test "$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)" -ge 4608
+          test "$(df -Pm "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -ge 5120
+          python3 hack/agent/e2e-kind/e2e.py launch-vm
+          pid=$(cat "$VM_DIR/$VM_NAME.pid")
+          test -n "$(find "/proc/$pid/fd" -lname 'anon_inode:*kvm-vm*' -print -quit)"
+
       - name: Install v0.30.0 and initialize Sites
         run: python3 hack/operator-upgrade-e2e/release_pair.py install
 
       - name: Join Ubuntu worker with the v0.30.0 agent
         timeout-minutes: 35
         run: python3 hack/operator-upgrade-e2e/pair_worker.py
+
+      - name: Join gateway after the worker receives its Pod CIDR
+        env:
+          VM_NAME: operator-pair-gateway
+          VM_IP: "192.168.100.11"
+          VM_DIR: ${{ runner.temp }}/operator-pair-gateway
+        run: |
+          kubectl wait --for='jsonpath={.spec.podCIDR}=10.244.2.0/24' node/operator-pair-vm --timeout=180s
+          python3 hack/operator-upgrade-e2e/pair_worker.py
 
       - name: Qualify source
         id: source
@@ -102,8 +127,10 @@ jobs:
           PYTHONPATH=hack/agent/e2e-kind:hack/operator-upgrade-e2e python3 - <<'PY'
           import os, e2e, release_pair as pair
           pair.report_gateway(os.environ["VM_NAME"])
-          for prefix, pool in [(["docker", "exec", pair.CONTROL], pair.VM_POOL),
-                               (["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], pair.CONTROL_POOL)]:
+          gateway = ["ssh", *e2e.SSH_OPTS[:-1], f"{os.environ['RUNNER_TEMP']}/{pair.GW_NODE}/ssh/id_ed25519",
+                     f"{e2e.VM_SSH_USER}@{pair.GW_IP}"]
+          for prefix, pool in [(gateway, pair.VM_POOL),
+                               (["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], pair.GW_POOL)]:
               try:
                   print(pair.run(*prefix, "ip", "-4", "route", "get", str(pair.ip_network(pool)[1]), timeout=10))
               except RuntimeError:
@@ -131,15 +158,17 @@ jobs:
           import e2e
 
           phase = os.environ["PHASE"]
+          gateway_ssh = ["ssh", *e2e.SSH_OPTS[:-1], f"{os.environ['RUNNER_TEMP']}/{pair.GW_NODE}/ssh/id_ed25519",
+                         f"{e2e.VM_SSH_USER}@{pair.GW_IP}"]
           try:
               print("Gateway IPv4 neighbor thresholds:", pair.run(
-                  "docker", "exec", pair.CONTROL, "sysctl", "-n",
+                  *gateway_ssh, "sysctl", "-n",
                   *[f"net.ipv4.neigh.default.gc_thresh{i}" for i in range(1, 4)], timeout=10).split())
           except RuntimeError:
               print("Gateway IPv4 neighbor thresholds unavailable")
           try:
               gateway = pair.get("pods", "-n", pair.SYSTEM, "-l", "app.kubernetes.io/name=unbounded-net-node",
-                                 "--field-selector", "spec.nodeName=" + pair.CONTROL)["items"]
+                                 "--field-selector", "spec.nodeName=" + pair.GW_NODE)["items"]
               for pod in gateway:
                   logs = pair.kubectl("logs", "-n", pair.SYSTEM, pod["metadata"]["name"],
                                       "--all-containers", "--tail=500", timeout=15)
@@ -185,7 +214,7 @@ jobs:
               print("Internal gateway:", pool["spec"].get("type") == "Internal",
                     "members:", len(members),
                     "VM site connected:", "default" in (status.get("connectedSites") or []),
-                    "control IP present:", any(pair.CONTROL_IP in (n.get("internalIPs") or []) for n in members))
+                    "gateway IP present:", any(pair.GW_IP in (n.get("internalIPs") or []) for n in members))
               for site in ("cluster", "default"):
                   assignment = pair.get("sitegatewaypoolassignments.net.unbounded-cloud.io/" + site)
                   print(site, "assigned to gw-main:", "gw-main" in assignment["spec"]["gatewayPools"])
@@ -208,9 +237,10 @@ jobs:
           client = pod_ip("client", pair.VM_POOL)
           for label, prefix, pod, host in [
               ("control", ["docker", "exec", pair.CONTROL], client, pair.VM_IP),
-              ("worker", ["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], server, pair.CONTROL_IP),
+              ("gateway", gateway_ssh, server, pair.VM_IP),
+              ("worker", ["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], server, pair.GW_IP),
           ]:
-              pool = pair.VM_POOL if label == "control" else pair.CONTROL_POOL
+              pool = pair.GW_POOL if label == "worker" else pair.VM_POOL
               for command in (["ip", "-4", "route", "get", str(ip_network(pool)[1])],
                               ["sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.wg51821.rp_filter"],
                               ["ip", "-s", "link", "show", "dev", "wg51821"],
@@ -233,6 +263,15 @@ jobs:
             kubectl --request-timeout=10s get nodes || true
             kubectl --request-timeout=10s get deployments,daemonsets,pods -A || true
           } > "$RUNNER_TEMP/operator-pair-status.txt" 2>/dev/null
+
+      - name: Stop gateway before removing the shared bridge
+        if: always() && steps.setup.outcome != 'skipped'
+        env:
+          VM_NAME: operator-pair-gateway
+          VM_DIR: ${{ runner.temp }}/operator-pair-gateway
+        run: |
+          PYTHONPATH=hack/agent/e2e-kind python3 -c 'import e2e; e2e._stop_qemu()'
+          sudo ip link del tap-pair-gw 2>/dev/null || true
 
       - name: Tear down VM, bridge and kind
         if: always() && steps.setup.outcome != 'skipped'

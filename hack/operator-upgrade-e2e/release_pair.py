@@ -17,6 +17,7 @@ SOURCE, TARGET = "v0.30.0", "v0.32.0"
 CONTROL = "operator-pair-control-plane"
 KIND_WORKER = "operator-pair-worker"
 GATEWAY = "unbounded-cloud.io/unbounded-net-gateway"
+GW_NODE, GW_IP, GW_POOL = "operator-pair-gateway", "192.168.100.11", "10.244.3.0/24"
 SYSTEM = "unbounded-system"
 VM_IP = "192.168.100.10"
 CONTROL_IP = "192.168.100.2"
@@ -75,26 +76,32 @@ def check_node(node, site, ip, pool):
 
 
 def worker(nodes, containers):
-    require(len(nodes) == 3 and containers == {CONTROL, KIND_WORKER}, "expected two kind nodes and one VM")
+    require(len(nodes) == 4 and containers == {CONTROL, KIND_WORKER}, "expected two kind nodes and two VMs")
     for node in nodes:
         meta = node["metadata"]
         labels = meta["labels"]
+        require((labels.get(GATEWAY) == "true") == (meta["name"] == GW_NODE),
+                "only the dedicated VM may match gw-main")
         if meta["name"] == CONTROL:
             require("node-role.kubernetes.io/control-plane" in labels
                     and labels.get("unbounded-cloud.io/site") == "cluster", "expected cluster Site control plane")
-            require(labels.get(GATEWAY) == "true", "control plane must match gw-main")
             check_node(node, "cluster", CONTROL_IP, CONTROL_POOL)
         elif meta["name"] == KIND_WORKER:
-            require(labels.get("unbounded-cloud.io/site") == "cluster" and labels.get(GATEWAY) != "true"
+            require(labels.get("unbounded-cloud.io/site") == "cluster"
                     and "node-role.kubernetes.io/control-plane" not in labels, "expected non-gateway kind worker")
             check_node(node, "cluster", KIND_IP, KIND_POOL)
+        elif meta["name"] == GW_NODE:
+            require(labels.get("unbounded-cloud.io/site") == "gateway"
+                    and "node-role.kubernetes.io/control-plane" not in labels, "expected gateway Site VM")
+            check_node(node, "gateway", GW_IP, GW_POOL)
         else:
             require("node-role.kubernetes.io/control-plane" not in labels
                     and labels.get("unbounded-cloud.io/site") == "default", "expected default Site worker")
             check_node(node, "default", VM_IP, VM_POOL)
     names = {n["metadata"]["name"] for n in nodes}
-    require(containers < names and len(names) == 3, "missing kind node or VM")
-    return (names - containers).pop()
+    fixed = containers | {GW_NODE}
+    require(fixed < names and len(names) == 4, "missing kind node or VM")
+    return (names - fixed).pop()
 
 
 def identity(sites, nodes):
@@ -122,7 +129,7 @@ def rollout(obj, version, vm=None, pods=()):
                 ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")),
                 f"{name}: incomplete rollout")
         return
-    require(all(status.get(key) == 3 for key in ("desiredNumberScheduled", "currentNumberScheduled",
+    require(all(status.get(key) == 4 for key in ("desiredNumberScheduled", "currentNumberScheduled",
                 "updatedNumberScheduled", "numberReady", "numberAvailable")), f"{name}: incomplete rollout")
     require(any(p["spec"].get("nodeName") == vm and ready(p) and correct_image(p["spec"])
                 and any(ref.get("controller") and ref["uid"] == meta["uid"]
@@ -132,12 +139,12 @@ def rollout(obj, version, vm=None, pods=()):
 
 def sites():
     result = {}
-    for name in ("cluster", "default"):
+    for name in ("cluster", "default", "gateway"):
         site = get(f"sites.unbounded-cloud.io/{name}")
         spec = site["spec"]
         require(not site["metadata"].get("deletionTimestamp")
-                and spec.get("manageCniPlugin") is (name == "default"), f"invalid {name} Site")
-        if name == "default":
+                and spec.get("manageCniPlugin") is (name != "cluster"), f"invalid {name} Site")
+        if name != "cluster":
             rules = spec.get("podCidrAssignments") or []
             require(len(rules) == 1 and rules[0].get("assignmentEnabled") is False,
                     "Kubernetes must remain the sole VM Pod CIDR allocator")
@@ -170,7 +177,7 @@ def network_status(address):
 
 
 def report_gateway(vm):
-    for address, remote in ((VM_IP, CONTROL), (CONTROL_IP, vm)):
+    for address, remote in ((VM_IP, GW_NODE), (GW_IP, vm)):
         try:
             status = network_status(address)
         except RuntimeError:
@@ -192,7 +199,7 @@ def report_gateway(vm):
 
 
 def check_health_route(ssh):
-    endpoint = str(ip_network(CONTROL_POOL)[1])
+    endpoint = str(ip_network(GW_POOL)[1])
     route = run(*ssh, "ip", "-4", "route", "get", endpoint, timeout=10).split()
     require(any(key == "dev" and value == "unbounded0" for key, value in zip(route, route[1:])),
             "VM gateway health route bypasses unbounded0")
@@ -208,17 +215,17 @@ def check_vm_network(vm):
     require(type(count) is int and count > 0, "VM net-node reports no installed managed routes")
     gateways = [p for p in status.get("peers") or [] if p.get("peerType") == "gateway"]
     require(gateways, "VM net-node: no gateway peer")
-    expected = [p for p in gateways if p.get("name") == CONTROL and p.get("siteName") == "cluster"]
+    expected = [p for p in gateways if p.get("name") == GW_NODE and p.get("siteName") == "gateway"]
     require(expected, "VM net-node: unexpected gateway name or Site")
     connected = [p for p in expected if (p.get("tunnel") or {}).get("interface")]
-    require(connected, "VM net-node: missing tunnel interface for cluster gateway")
+    require(connected, "VM net-node: missing tunnel interface for dedicated gateway")
     connected = [p for p in connected if p["tunnel"].get("protocol") == "WireGuard"]
     require(connected, "VM net-node: expected WireGuard for the VM gateway assignment")
     for peer in connected:
         health = peer.get("healthCheck") or {}
         if health.get("enabled") and health.get("status", "").lower() == "up":
             return
-    raise RuntimeError("VM net-node: cluster gateway health check is not up")
+    raise RuntimeError("VM net-node: dedicated gateway health check is not up")
 
 
 def probe(phase, remote_ip, service_ip):
@@ -292,25 +299,29 @@ def install(cli, config):
     kubectl("patch", "daemonset/kindnet", "-n", "kube-system", "--type=merge", "-p",
             json.dumps({"spec": {"template": {"spec": {"nodeSelector": {"pair-kindnet": "true"}}}}}))
     kubectl("rollout", "status", "daemonset/kindnet", "-n", "kube-system", "--timeout=120s", timeout=130)
-    kubectl("label", "node", CONTROL, GATEWAY + "=true", "--overwrite")
-    # The source CLI permits one available operator replica until the VM joins.
     run(cli, "install", "--kubeconfig", config, timeout=600)
     # The two kind nodes share a Site, separate from the VM on the same bridge.
     run(cli, "site", "init", "--kubeconfig", config, "--name", "default",
         "--cluster-node-cidr", "192.168.100.0/29", "--node-cidr", VM_IP + "/32",
         "--cluster-pod-cidr", "10.244.0.0/23", "--pod-cidr", VM_POOL,
         "--manage-cni-plugin=false", timeout=180)
-    # The CLI sets both Sites alike. Only the VM needs Unbounded CNI, not a second IPAM allocator.
+    # Both guests use Unbounded CNI; Kubernetes allocates all four Pod CIDRs.
     kubectl("patch", "sites.unbounded-cloud.io/default", "--type=json", "-p", json.dumps([
         {"op": "add", "path": "/spec/podCidrAssignments/0/assignmentEnabled", "value": False},
         {"op": "replace", "path": "/spec/manageCniPlugin", "value": True},
     ]))
-    # Both Sites are on-link. Keep their node addresses out of the overlay
+    kubectl("create", "-f", "-", stdin=json.dumps({
+        "apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "Site",
+        "metadata": {"name": "gateway", "labels": {"unbounded-cloud.io/site": "gateway"}},
+        "spec": {"nodeCidrs": [GW_IP + "/32"], "manageCniPlugin": True,
+                 "podCidrAssignments": [{"assignmentEnabled": False, "cidrBlocks": [GW_POOL]}]},
+    }))
+    # All Sites are on-link. Keep their node addresses out of the overlay
     # without creating a direct Pod mesh that bypasses the gateway.
     kubectl("create", "-f", "-", stdin=json.dumps({
         "apiVersion": "net.unbounded-cloud.io/v1alpha1", "kind": "SitePeering",
         "metadata": {"name": "vm-bridge"},
-        "spec": {"sites": ["cluster", "default"], "meshNodes": False},
+        "spec": {"sites": ["cluster", "default", "gateway"], "meshNodes": False},
     }))
     # Pin only the remote assignment so both ends use the same cross-site transport.
     kubectl("patch", "sitegatewaypoolassignments.net.unbounded-cloud.io/default", "--type=merge",

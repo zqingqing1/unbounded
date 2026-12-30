@@ -8,10 +8,10 @@ from pathlib import Path
 import sys
 import tempfile
 
-from release_pair import CONTROL, SOURCE, VM_IP, require, run
+from release_pair import CONTROL, GATEWAY, GW_IP, GW_NODE, SOURCE, VM_IP, kubectl, require, run
 
 
-def bootstrap(cli, config, endpoint, ssh):
+def bootstrap(cli, config, endpoint, ssh, *, gateway=False):
     # The Docker IP is reachable from the VM and in the API certificate SANs.
     # Render directly against it so the CLI verifies TLS before emitting a script.
     with tempfile.TemporaryDirectory(dir=Path(config).parent) as folder:
@@ -19,9 +19,9 @@ def bootstrap(cli, config, endpoint, ssh):
             copy.write(Path(config).read_bytes())
         run("kubectl", "--kubeconfig", copy.name, "config", "set-cluster", "kind-operator-pair",
             "--server", endpoint)
-        script = run(cli, "machine", "manual-bootstrap", "operator-pair-vm",
-                     "--kubeconfig", copy.name, "--site", "default", "--agent-version", SOURCE,
-                     "--node-ip", VM_IP, timeout=120)
+        script = run(cli, "machine", "manual-bootstrap", GW_NODE if gateway else "operator-pair-vm",
+                     "--kubeconfig", copy.name, "--site", "gateway" if gateway else "default",
+                     "--agent-version", SOURCE, "--node-ip", GW_IP if gateway else VM_IP, timeout=120)
     require(script.startswith("#!/bin/bash\n") and f'"ApiServer": "{endpoint}"' in script,
             "unexpected bootstrap script or API endpoint")
     run(*ssh, "sudo -n bash -s", stdin=script + "\n", timeout=1200)
@@ -31,14 +31,24 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent" / "e2e-kind"))
     import e2e as harness
 
-    require(harness.KIND_CONTAINER == CONTROL and harness.VM_IP == VM_IP,
-            "expected operator-pair control plane and worker")
+    gateway = harness.VM_NAME == GW_NODE
+    require(harness.KIND_CONTAINER == CONTROL and (harness.VM_NAME, harness.VM_IP) in
+            {(GW_NODE, GW_IP), ("operator-pair-vm", VM_IP)}, "unexpected cluster or VM")
     harness.pin_kubeconfig("configure-kind-kube-proxy")
-    harness.configure_kind_kube_proxy()
+    if not gateway:
+        harness.configure_kind_kube_proxy()
     harness.wait_for_cloud_init()
+    ssh = ["ssh", *harness.SSH_OPTS, "-o", "ServerAliveInterval=30", harness.SSH_TARGET]
+    if gateway:
+        run(*ssh, "sysctl", "-n", *[f"net.ipv4.neigh.default.gc_thresh{i}" for i in range(1, 4)])
+        route = run(*ssh, "ip", "-4", "route", "get", VM_IP).split()
+        require("via" not in route and GW_IP in route, "gateway must reach worker directly on bridge")
     bootstrap(Path(os.environ["RUNNER_TEMP"]) / SOURCE / "kubectl-unbounded",
               os.environ["KUBECONFIG"], harness.kind_api_server_url(),
-              ["ssh", *harness.SSH_OPTS, "-o", "ServerAliveInterval=30", harness.SSH_TARGET])
+              ssh, gateway=gateway)
+    kubectl("wait", "--for=create", "node/" + harness.VM_NAME, "--timeout=300s", timeout=310)
+    if gateway:
+        kubectl("label", "node", GW_NODE, GATEWAY + "=true", "--overwrite")
 
 
 if __name__ == "__main__":

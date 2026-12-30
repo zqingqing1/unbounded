@@ -131,6 +131,24 @@ jobs:
           import e2e
 
           phase = os.environ["PHASE"]
+          try:
+              print("Gateway IPv4 neighbor thresholds:", pair.run(
+                  "docker", "exec", pair.CONTROL, "sysctl", "-n",
+                  *[f"net.ipv4.neigh.default.gc_thresh{i}" for i in range(1, 4)], timeout=10).split())
+          except RuntimeError:
+              print("Gateway IPv4 neighbor thresholds unavailable")
+          try:
+              gateway = pair.get("pods", "-n", pair.SYSTEM, "-l", "app.kubernetes.io/name=unbounded-net-node",
+                                 "--field-selector", "spec.nodeName=" + pair.CONTROL)["items"]
+              for pod in gateway:
+                  logs = pair.kubectl("logs", "-n", pair.SYSTEM, pod["metadata"]["name"],
+                                      "--all-containers", "--tail=500", timeout=15)
+                  failures = [line for line in logs.splitlines() if "reconcile mesh neighbor capacity" in line]
+                  print("Gateway neighbor capacity errors:", len(failures),
+                        "missing IPv4 threshold:", any("/ipv4/neigh/default/gc_thresh" in line
+                                                       and "no such file" in line for line in failures))
+          except RuntimeError:
+              print("Gateway log diagnostics unavailable")
           operators = pair.get("pods", "-n", pair.SYSTEM, "-l", "app.kubernetes.io/name=unbounded-operator")
           for pod in operators["items"]:
               print(pod["metadata"]["name"], pod["spec"].get("nodeName", "unassigned"),

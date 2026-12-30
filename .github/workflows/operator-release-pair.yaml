@@ -7,7 +7,34 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.freeze.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify published Azure/unbounded releases
+        id: freeze
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 hack/operator-upgrade-e2e/compatibility.py stage "$RUNNER_TEMP/verified" v0.32.0
+          digest=$(sha256sum "$RUNNER_TEMP/verified/plan.json")
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: verified-releases
+          path: ${{ runner.temp }}/verified
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   upgrade:
+    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -21,8 +48,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Prepare dedicated kubeconfig and released CLIs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-releases
+          path: ${{ runner.temp }}/verified
+
+      - name: Prepare dedicated kubeconfig and verified CLIs
+        id: inputs
         shell: bash
+        env:
+          PLAN_DIGEST: ${{ needs.verify.outputs.digest }}
         run: |
           set -euo pipefail
           umask 077
@@ -31,18 +66,13 @@ jobs:
             echo "E2E_KUBECONFIG=$RUNNER_TEMP/operator-pair.kubeconfig"
             echo "VM_DIR=$RUNNER_TEMP/operator-pair-vm"
           } >> "$GITHUB_ENV"
-          archive=kubectl-unbounded-linux-amd64.tar.gz
+          root="$RUNNER_TEMP/verified"
+          python3 hack/operator-upgrade-e2e/compatibility.py unpack "$root" "$PLAN_DIGEST" v0.30.0 v0.32.0
           for tag in v0.30.0 v0.32.0; do
-            mkdir "$RUNNER_TEMP/$tag"
-            cd "$RUNNER_TEMP/$tag"
-            for asset in "$archive" checksums.txt; do
-              curl -fsSL --retry 3 --max-time 120 -o "$asset" \
-                "https://github.com/Azure/unbounded/releases/download/$tag/$asset"
-            done
-            awk -v name="$archive" '$2 == name {print}' checksums.txt | sha256sum --strict -c -
-            tar -xzf "$archive" kubectl-unbounded
-            test -x kubectl-unbounded
+            ln -s "$root/$tag" "$RUNNER_TEMP/$tag"
           done
+          image=$(jq -er '.include[] | select(.source == "v0.30.0" and .kubernetes == "v1.35.0") | .node_image' "$root/plan.json")
+          echo "node_image=$image" >> "$GITHUB_OUTPUT"
 
       - name: Configure a non-gateway kind worker for the second operator replica
         run: |
@@ -62,7 +92,7 @@ jobs:
           vm-subnet: ${{ env.VM_SUBNET }}
           kind-version: v0.31.0
           kind-config: ${{ runner.temp }}/pair-kind.yaml
-          node-image: kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+          node-image: ${{ steps.inputs.outputs.node_image }}
 
       - name: Attach non-gateway kind worker to the VM bridge
         run: |

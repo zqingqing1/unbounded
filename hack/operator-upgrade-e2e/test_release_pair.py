@@ -84,6 +84,14 @@ class QualificationTest(unittest.TestCase):
             with patch.dict(node_obj, {key: value}), self.assertRaises(RuntimeError):
                 pair.worker(self.nodes, self.kinds)
 
+    def test_worker_distinguishes_wrong_address_from_wrong_pod_allocation(self):
+        with patch.dict(self.vm["status"]["addresses"][0], address="192.168.100.11"):
+            with self.assertRaisesRegex(RuntimeError, r"InternalIP.*192\.168\.100\.11"):
+                pair.worker(self.nodes, self.kinds)
+        with patch.dict(self.vm["spec"], podCIDR="10.244.3.0/24"):
+            with self.assertRaisesRegex(RuntimeError, r"Pod CIDR.*10\.244\.3\.0/24"):
+                pair.worker(self.nodes, self.kinds)
+
     def test_old_or_incomplete_deployment_cannot_pass(self):
         template = {"containers": [{"name": "controller", "image": "ghcr.io/azure/unbounded-operator:v0.32.0"}]}
         deployment = {"metadata": {"generation": 3, "name": "unbounded-operator"},

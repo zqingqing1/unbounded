@@ -66,8 +66,11 @@ def check_node(node, site, ip, pool):
     status = node["status"]
     require(ready(node) and status["nodeInfo"]["kubeletVersion"].startswith("v1.35."),
             f"{site} node must be Ready with kubelet 1.35")
-    require(any(a["type"] == "InternalIP" and a["address"] == ip for a in status["addresses"])
-            and node["spec"].get("podCIDR") == pool, f"unexpected {site} node IP or Pod CIDR")
+    addresses = [a["address"] for a in status.get("addresses", []) if a["type"] == "InternalIP"]
+    allocated = node["spec"].get("podCIDR")
+    name = node["metadata"]["name"]
+    require(ip in addresses, f"{name}: expected InternalIP {ip}, got {addresses}")
+    require(allocated == pool, f"{name}: expected Pod CIDR {pool}, got {allocated}")
 
 
 def worker(nodes, containers):

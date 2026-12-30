@@ -116,9 +116,42 @@ jobs:
           VM_DIR: ${{ runner.temp }}/operator-pair-gateway
         run: python3 hack/operator-upgrade-e2e/pair_worker.py
 
+      - name: Prepare bounded peer health sampling
+        run: |
+          cat > "$RUNNER_TEMP/observe-pair.py" <<'PY'
+          import os, sys, time
+          import release_pair as pair
+
+          start = time.monotonic()
+          for tick in range(61):
+              time.sleep(max(0, start + tick * 5 - time.monotonic()))
+              for direction, address, remote in (
+                  ("worker", pair.VM_IP, pair.GW_NODE),
+                  ("gateway", pair.GW_IP, os.environ["VM_NAME"]),
+              ):
+                  try:
+                      peers = pair.network_status(address).get("peers") or []
+                      matches = [p for p in peers if p.get("name") in (remote, remote + "/assignment/gw-main")
+                                 and (p.get("tunnel") or {}).get("protocol") == "WireGuard"]
+                      if len(matches) != 1:
+                          print("peer-sample", sys.argv[1], tick, direction, "matches", len(matches))
+                          continue
+                      health = matches[0].get("healthCheck") or {}
+                      tunnel = matches[0]["tunnel"]
+                      print("peer-sample", sys.argv[1], tick, direction, health.get("status"),
+                            "age", health.get("uptime"), "rtt", health.get("rtt"),
+                            "rx", tunnel.get("rxBytes"), "tx", tunnel.get("txBytes"))
+                  except RuntimeError:
+                      print("peer-sample", sys.argv[1], tick, direction, "unavailable")
+          PY
+
       - name: Qualify source
         id: source
-        run: python3 hack/operator-upgrade-e2e/release_pair.py before
+        run: |
+          PYTHONPATH=hack/operator-upgrade-e2e timeout 305s python3 -u "$RUNNER_TEMP/observe-pair.py" before &
+          observer=$!
+          python3 hack/operator-upgrade-e2e/release_pair.py before
+          wait "$observer" || echo "Source sampling incomplete"
 
       - name: Record source gateway health and routes
         run: |
@@ -140,7 +173,11 @@ jobs:
 
       - name: Qualify target
         id: target
-        run: python3 hack/operator-upgrade-e2e/release_pair.py after
+        run: |
+          PYTHONPATH=hack/operator-upgrade-e2e timeout 305s python3 -u "$RUNNER_TEMP/observe-pair.py" after &
+          observer=$!
+          python3 hack/operator-upgrade-e2e/release_pair.py after
+          wait "$observer" || echo "Target sampling incomplete"
 
       - name: Diagnose failed qualification scheduling and routes
         if: failure() && (steps.source.outcome == 'failure' || steps.target.outcome == 'failure')

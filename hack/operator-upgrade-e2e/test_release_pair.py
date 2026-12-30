@@ -96,9 +96,10 @@ class QualificationTest(unittest.TestCase):
         commands = [call.args for call in run.call_args_list]
         self.assertTrue(any("daemonset/kindnet" in cmd and "patch" in cmd for cmd in commands))
         self.assertTrue(any("sites.unbounded-cloud.io/default" in cmd and "patch" in cmd for cmd in commands))
-        self.assertTrue(any("sitegatewaypoolassignments.net.unbounded-cloud.io/default" in cmd
-                            and json.loads(cmd[-1])["spec"]["tunnelProtocol"] == "WireGuard"
-                            for cmd in commands))
+        assignments = {cmd[2].split("/")[-1]: json.loads(cmd[-1])["spec"]["tunnelProtocol"]
+                       for cmd in commands if cmd[:2] == ("kubectl", "patch")
+                       and cmd[2].startswith("sitegatewaypoolassignments.net.unbounded-cloud.io/")}
+        self.assertEqual(assignments, {"cluster": "None", "default": "WireGuard"})
         init = next(cmd for cmd in commands if cmd[:3] == ("cli", "site", "init"))
         self.assertIn("--manage-cni-plugin=false", init)
         self.assertEqual(init[init.index("--cluster-pod-cidr") + 1], "10.244.0.0/23")

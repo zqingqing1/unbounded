@@ -324,9 +324,11 @@ def install(cli, config):
         "metadata": {"name": "vm-bridge"},
         "spec": {"sites": ["cluster", "default", "gateway"], "meshNodes": False},
     }))
-    # Pin only the remote assignment so both ends use the same cross-site transport.
-    kubectl("patch", "sitegatewaypoolassignments.net.unbounded-cloud.io/default", "--type=merge",
-            "-p", json.dumps({"spec": {"tunnelProtocol": "WireGuard"}}))
+    # The kind nodes share the gateway's bridge but cannot terminate overlay
+    # tunnels without neighbor sysctls. Keep the worker leg on WireGuard.
+    for site, protocol in (("cluster", "None"), ("default", "WireGuard")):
+        kubectl("patch", f"sitegatewaypoolassignments.net.unbounded-cloud.io/{site}", "--type=merge",
+                "-p", json.dumps({"spec": {"tunnelProtocol": protocol}}))
     # The CLI creates an External pool, but kind has no routable public gateway.
     kubectl("patch", "gatewaypools.net.unbounded-cloud.io/gw-main", "--type=merge",
             "-p", json.dumps({"spec": {"type": "Internal"}}))

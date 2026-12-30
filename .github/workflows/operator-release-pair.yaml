@@ -157,6 +157,14 @@ jobs:
 
           phase = os.environ["PHASE"]
           worker_pool = os.environ["PAIR_WORKER_CIDR"]
+          try:
+              for peer in pair.network_status(pair.GW_IP).get("peers") or []:
+                  node = (peer.get("name") or "").split("/")[0]
+                  if node in (pair.CONTROL, pair.KIND_WORKER):
+                      print("Gateway to", node, "protocol:", (peer.get("tunnel") or {}).get("protocol"),
+                            "health:", (peer.get("healthCheck") or {}).get("status"))
+          except RuntimeError:
+              print("Gateway downlink status unavailable")
           gateway_ssh = ["ssh", *e2e.SSH_OPTS[:-1], f"{os.environ['RUNNER_TEMP']}/{pair.GW_NODE}/ssh/id_ed25519",
                          f"{e2e.VM_SSH_USER}@{pair.GW_IP}"]
           try:

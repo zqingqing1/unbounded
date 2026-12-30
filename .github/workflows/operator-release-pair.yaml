@@ -114,9 +114,7 @@ jobs:
           VM_NAME: operator-pair-gateway
           VM_IP: "192.168.100.11"
           VM_DIR: ${{ runner.temp }}/operator-pair-gateway
-        run: |
-          kubectl wait --for='jsonpath={.spec.podCIDR}=10.244.2.0/24' node/operator-pair-vm --timeout=180s
-          python3 hack/operator-upgrade-e2e/pair_worker.py
+        run: python3 hack/operator-upgrade-e2e/pair_worker.py
 
       - name: Qualify source
         id: source
@@ -129,7 +127,7 @@ jobs:
           pair.report_gateway(os.environ["VM_NAME"])
           gateway = ["ssh", *e2e.SSH_OPTS[:-1], f"{os.environ['RUNNER_TEMP']}/{pair.GW_NODE}/ssh/id_ed25519",
                      f"{e2e.VM_SSH_USER}@{pair.GW_IP}"]
-          for prefix, pool in [(gateway, pair.VM_POOL),
+          for prefix, pool in [(gateway, os.environ["PAIR_WORKER_CIDR"]),
                                (["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], os.environ["PAIR_GATEWAY_CIDR"])]:
               try:
                   print(pair.run(*prefix, "ip", "-4", "route", "get", str(pair.ip_network(pool)[1]), timeout=10))
@@ -158,6 +156,7 @@ jobs:
           import e2e
 
           phase = os.environ["PHASE"]
+          worker_pool = os.environ["PAIR_WORKER_CIDR"]
           gateway_ssh = ["ssh", *e2e.SSH_OPTS[:-1], f"{os.environ['RUNNER_TEMP']}/{pair.GW_NODE}/ssh/id_ed25519",
                          f"{e2e.VM_SSH_USER}@{pair.GW_IP}"]
           try:
@@ -228,19 +227,19 @@ jobs:
               print("VM slice entries:", len(workers))
               for node in workers:
                   print("VM IP present:", pair.VM_IP in (node.get("internalIPs") or []),
-                        "VM CIDR present:", pair.VM_POOL in (node.get("podCIDRs") or []),
+                        "VM CIDR present:", worker_pool in (node.get("podCIDRs") or []),
                         "peer identity present:", bool(node.get("wireGuardPublicKey")))
           except RuntimeError:
               print("SiteNodeSlices unavailable")
 
           server = pod_ip("server", pair.CONTROL_POOL)
-          client = pod_ip("client", pair.VM_POOL)
+          client = pod_ip("client", worker_pool)
           for label, prefix, pod, host in [
               ("control", ["docker", "exec", pair.CONTROL], client, pair.VM_IP),
               ("gateway", gateway_ssh, server, pair.VM_IP),
               ("worker", ["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], server, pair.GW_IP),
           ]:
-              pool = os.environ["PAIR_GATEWAY_CIDR"] if label == "worker" else pair.VM_POOL
+              pool = os.environ["PAIR_GATEWAY_CIDR"] if label == "worker" else worker_pool
               for command in (["ip", "-4", "route", "get", str(ip_network(pool)[1])],
                               ["sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.wg51821.rp_filter"],
                               ["ip", "-s", "link", "show", "dev", "wg51821"],

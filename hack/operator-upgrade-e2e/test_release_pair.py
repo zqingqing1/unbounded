@@ -25,7 +25,7 @@ def node(name, ip, site, pool):
 
 class QualificationTest(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(pair.os.environ, PAIR_GATEWAY_CIDR="10.244.3.0/24")
+        env = patch.dict(pair.os.environ, PAIR_GATEWAY_CIDR="10.244.3.0/24", PAIR_WORKER_CIDR="10.244.2.0/24")
         env.start()
         self.addCleanup(env.stop)
         self.cp = node("operator-pair-control-plane", "192.168.100.2", "cluster", "10.244.0.0/24")
@@ -55,6 +55,14 @@ class QualificationTest(unittest.TestCase):
         del self.gateway["metadata"]["labels"][pair.GATEWAY]
         with self.assertRaises(RuntimeError):
             pair.worker(self.nodes, self.kinds)
+
+    def test_worker_accepts_nonsequential_allocation_but_rejects_drift(self):
+        with patch.dict(pair.os.environ, PAIR_WORKER_CIDR="10.244.5.0/24"):
+            self.vm["spec"]["podCIDR"] = "10.244.5.0/24"
+            self.assertEqual(pair.worker(self.nodes, self.kinds), "agent-e2e")
+            self.vm["spec"]["podCIDR"] = "10.244.2.0/24"
+            with self.assertRaisesRegex(RuntimeError, "expected Pod CIDR"):
+                pair.worker(self.nodes, self.kinds)
 
     def test_gateway_route_and_identity_follow_pinned_allocation(self):
         with patch.dict(pair.os.environ, PAIR_GATEWAY_CIDR="10.244.4.0/24"):

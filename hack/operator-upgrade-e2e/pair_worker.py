@@ -11,17 +11,24 @@ import sys
 import tempfile
 
 from release_pair import (CONTROL, CONTROL_POOL, GATEWAY, GW_IP, GW_NODE, KIND_POOL,
-                          SOURCE, VM_IP, VM_POOL, kubectl, require, run)
+                          SOURCE, VM_IP, INITIAL_GATEWAY_POOL, kubectl, require, run)
 
 
-def gateway_pool(cidr):
+def guest_pool(cidr, worker_pool=None):
     try:
         pool = ip_network(cidr)
     except ValueError:
-        raise RuntimeError("invalid gateway Pod CIDR") from None
+        raise RuntimeError("invalid guest Pod CIDR") from None
     require(pool.version == 4 and pool.prefixlen == 24 and pool.subnet_of(ip_network("10.244.0.0/16"))
-            and str(pool) not in (CONTROL_POOL, KIND_POOL, VM_POOL), "unexpected gateway Pod CIDR")
+            and str(pool) not in (CONTROL_POOL, KIND_POOL, worker_pool), "unexpected guest Pod CIDR")
     return str(pool)
+
+
+def set_site_pool(site, pool):
+    kubectl("patch", "sites.unbounded-cloud.io/" + site, "--type=json", "-p", json.dumps([
+        {"op": "test", "path": "/spec/podCidrAssignments/0/assignmentEnabled", "value": False},
+        {"op": "replace", "path": "/spec/podCidrAssignments/0/cidrBlocks", "value": [pool]},
+    ]))
 
 
 def bootstrap(cli, config, endpoint, ssh, *, gateway=False):
@@ -60,14 +67,19 @@ def main():
               os.environ["KUBECONFIG"], harness.kind_api_server_url(),
               ssh, gateway=gateway)
     kubectl("wait", "--for=create", "node/" + harness.VM_NAME, "--timeout=300s", timeout=310)
+    node = "node/" + harness.VM_NAME
+    print(f"Waiting for Kubernetes to allocate a Pod CIDR to {node}", flush=True)
+    kubectl("wait", "--for=jsonpath={.spec.podCIDR}", node, "--timeout=180s", timeout=190)
+    pool = guest_pool(kubectl("get", node, "-o", "jsonpath={.spec.podCIDR}"),
+                      os.environ["PAIR_WORKER_CIDR"] if gateway else None)
+    print(f"{node} allocated {pool}", flush=True)
+    # Both Sites require an initial range, but Kubernetes can skip or reuse a block.
+    if not gateway and pool == INITIAL_GATEWAY_POOL:
+        set_site_pool("gateway", "10.244.4.0/24")
+    set_site_pool("gateway" if gateway else "default", pool)
+    with open(os.environ["GITHUB_ENV"], "a") as env:
+        print(("PAIR_GATEWAY_CIDR=" if gateway else "PAIR_WORKER_CIDR=") + pool, file=env)
     if gateway:
-        kubectl("wait", "--for=jsonpath={.spec.podCIDR}", "node/" + GW_NODE, "--timeout=180s", timeout=190)
-        pool = gateway_pool(kubectl("get", "node/" + GW_NODE, "-o", "jsonpath={.spec.podCIDR}"))
-        kubectl("patch", "sites.unbounded-cloud.io/gateway", "--type=json", "-p", json.dumps([
-            {"op": "replace", "path": "/spec/podCidrAssignments/0/cidrBlocks", "value": [pool]},
-        ]))
-        with open(os.environ["GITHUB_ENV"], "a") as env:
-            print("PAIR_GATEWAY_CIDR=" + pool, file=env)
         kubectl("label", "node", GW_NODE, GATEWAY + "=true", "--overwrite")
 
 

@@ -11,12 +11,13 @@ import pair_worker
 
 
 class WorkerTest(unittest.TestCase):
-    def test_gateway_pool_uses_kubernetes_allocation_and_rejects_overlap(self):
-        self.assertEqual(pair_worker.gateway_pool("10.244.4.0/24"), "10.244.4.0/24")
-        for invalid in ("10.244.0.0/24", "10.244.1.0/24", "10.244.2.0/24",
+    def test_guest_pool_uses_kubernetes_allocation_and_rejects_overlap(self):
+        self.assertEqual(pair_worker.guest_pool("10.244.4.0/24"), "10.244.4.0/24")
+        self.assertEqual(pair_worker.guest_pool("10.244.2.0/24", "10.244.5.0/24"), "10.244.2.0/24")
+        for invalid in ("10.244.0.0/24", "10.244.1.0/24", "10.244.5.0/24",
                         "10.244.4.0/25", "10.245.4.0/24", ""):
             with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
-                pair_worker.gateway_pool(invalid)
+                pair_worker.guest_pool(invalid, "10.244.5.0/24")
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory(dir=Path(__file__).parent)

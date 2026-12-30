@@ -21,7 +21,8 @@ GW_NODE, GW_IP = "operator-pair-gateway", "192.168.100.11"
 SYSTEM = "unbounded-system"
 VM_IP = "192.168.100.10"
 CONTROL_IP = "192.168.100.2"
-CONTROL_POOL, KIND_POOL, VM_POOL = "10.244.0.0/24", "10.244.1.0/24", "10.244.2.0/24"
+CONTROL_POOL, KIND_POOL = "10.244.0.0/24", "10.244.1.0/24"
+INITIAL_WORKER_POOL, INITIAL_GATEWAY_POOL = "10.244.2.0/24", "10.244.3.0/24"
 KIND_IP = "192.168.100.3"
 
 
@@ -97,7 +98,7 @@ def worker(nodes, containers):
         else:
             require("node-role.kubernetes.io/control-plane" not in labels
                     and labels.get("unbounded-cloud.io/site") == "default", "expected default Site worker")
-            check_node(node, "default", VM_IP, VM_POOL)
+            check_node(node, "default", VM_IP, os.environ["PAIR_WORKER_CIDR"])
     names = {n["metadata"]["name"] for n in nodes}
     fixed = containers | {GW_NODE}
     require(fixed < names and len(names) == 4, "missing kind node or VM")
@@ -275,7 +276,7 @@ def workloads(phase, vm, ssh):
                         print(f"{name}: {marker}", flush=True)
             raise
         live = get("pod/" + name, "-n", "default")
-        pool = CONTROL_POOL if role == "server" else VM_POOL
+        pool = CONTROL_POOL if role == "server" else os.environ["PAIR_WORKER_CIDR"]
         require(live["spec"]["nodeName"] == node and not live["spec"].get("hostNetwork")
                 and ready(live) and ip_address(live["status"]["podIP"]) in ip_network(pool),
                 f"invalid {role} placement, Pod IP or readiness")
@@ -303,7 +304,7 @@ def install(cli, config):
     # The two kind nodes share a Site, separate from the VM on the same bridge.
     run(cli, "site", "init", "--kubeconfig", config, "--name", "default",
         "--cluster-node-cidr", "192.168.100.0/29", "--node-cidr", VM_IP + "/32",
-        "--cluster-pod-cidr", "10.244.0.0/23", "--pod-cidr", VM_POOL,
+        "--cluster-pod-cidr", "10.244.0.0/23", "--pod-cidr", INITIAL_WORKER_POOL,
         "--manage-cni-plugin=false", timeout=180)
     # Both guests use Unbounded CNI; Kubernetes allocates all four Pod CIDRs.
     kubectl("patch", "sites.unbounded-cloud.io/default", "--type=json", "-p", json.dumps([
@@ -314,7 +315,7 @@ def install(cli, config):
         "apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "Site",
         "metadata": {"name": "gateway", "labels": {"unbounded-cloud.io/site": "gateway"}},
         "spec": {"nodeCidrs": [GW_IP + "/32"], "manageCniPlugin": True,
-                 "podCidrAssignments": [{"assignmentEnabled": False, "cidrBlocks": ["10.244.3.0/24"]}]},
+                 "podCidrAssignments": [{"assignmentEnabled": False, "cidrBlocks": [INITIAL_GATEWAY_POOL]}]},
     }))
     # All Sites are on-link. Keep their node addresses out of the overlay
     # without creating a direct Pod mesh that bypasses the gateway.

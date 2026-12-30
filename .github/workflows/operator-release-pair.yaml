@@ -1,10 +1,24 @@
-name: Operator release pair (v0.30.0 to v0.32.0)
+name: Operator release compatibility
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+    outputs:
+      evidence:
+        value: ${{ jobs.aggregate.outputs.evidence }}
+      digest:
+        value: ${{ jobs.aggregate.outputs.digest }}
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   verify:
@@ -12,38 +26,65 @@ jobs:
     timeout-minutes: 60
     outputs:
       digest: ${{ steps.freeze.outputs.digest }}
+      matrix: ${{ steps.freeze.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.workflow_sha }}
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: inputs.target == ''
       - name: Verify published Azure/unbounded releases
-        id: freeze
+        if: inputs.target == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
           python3 hack/operator-upgrade-e2e/compatibility.py stage "$RUNNER_TEMP/verified" v0.32.0
-          digest=$(sha256sum "$RUNNER_TEMP/verified/plan.json")
-          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.target == ''
         with:
-          name: verified-releases
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/verified
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: inputs.target != ''
+        with:
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+      - name: Bind matrix to the verified plan
+        id: freeze
+        env:
+          TARGET: ${{ inputs.target }}
+          EXPECTED: ${{ inputs.digest }}
+        run: |
+          plan="$RUNNER_TEMP/verified/plan.json"
+          digest=$(sha256sum "$plan")
+          if [[ -n "$TARGET" ]]; then
+            [[ "${digest%% *}" == "$EXPECTED" ]]
+            jq -e '.target == env.TARGET' "$plan"
+          fi
+          matrix=$(jq -ce 'select(.include | length > 0) | {include}' "$plan")
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   upgrade:
+    name: upgrade ${{ matrix.source }} ${{ matrix.target }} ${{ matrix.platform }} ${{ matrix.kubernetes }}
     needs: verify
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.verify.outputs.matrix) }}
     permissions:
       actions: read
       contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      PAIR_SOURCE: v0.30.0
-      PAIR_TARGET: v0.32.0
-      PAIR_KUBERNETES: v1.35.0
+      PAIR_SOURCE: ${{ matrix.source }}
+      PAIR_TARGET: ${{ matrix.target }}
+      PAIR_KUBERNETES: ${{ matrix.kubernetes }}
       PLAN_DIGEST: ${{ needs.verify.outputs.digest }}
       KIND_CLUSTER_NAME: operator-pair
       VM_NAME: operator-pair-vm
@@ -54,19 +95,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.workflow_sha }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: verified-releases
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/verified
 
       - name: Identify trial job
         env:
           GH_TOKEN: ${{ github.token }}
+          TRIAL: ${{ toJSON(matrix) }}
         run: |
+          set -euo pipefail
           jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
-          url=$(gh api "$jobs" --paginate --jq '.jobs[] | select(.name == "upgrade") | .html_url')
-          [[ "$url" =~ ^https://github.com/[^/]+/[^/]+/actions/runs/[0-9]+/job/[0-9]+$ ]]
+          gh api "$jobs" --paginate --jq '.jobs[] | {name,html_url,conclusion} | @json' > "$RUNNER_TEMP/jobs.jsonl"
+          url=$(python3 hack/operator-upgrade-e2e/compatibility.py trial-url "$TRIAL" < "$RUNNER_TEMP/jobs.jsonl")
           echo "PAIR_JOB_URL=$url" >> "$GITHUB_ENV"
 
       - name: Prepare dedicated kubeconfig and verified CLIs
@@ -312,7 +356,50 @@ jobs:
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: operator-pair-result
+          name: operator-pair-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/operator-pair.json
           if-no-files-found: error
           retention-days: 7
+
+  aggregate:
+    needs: [verify, upgrade]
+    if: "!cancelled() && needs.verify.result == 'success' && needs.upgrade.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+      evidence: ${{ steps.check.outputs.evidence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: operator-pair-result-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/results
+      - name: Check every trial against successful jobs in this attempt
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          gh api "$jobs" --paginate --jq '.jobs[] | {name,html_url,conclusion} | @json' > "$RUNNER_TEMP/jobs.jsonl"
+          unset GH_TOKEN
+          python3 hack/operator-upgrade-e2e/compatibility.py aggregate \
+            "$RUNNER_TEMP/verified" "$PLAN_DIGEST" "$RUNNER_TEMP/results" < "$RUNNER_TEMP/jobs.jsonl"
+          digest=$(sha256sum compatibility.json)
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "evidence=compatibility-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          jq -r '.results[] | "\(.source) -> \(.target) on \(.kubernetes): \(.job_url)"' compatibility.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.check.outputs.evidence }}
+          path: compatibility.json
+          if-no-files-found: error
+          retention-days: 90

@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # SPDX-License-Identifier: Apache-2.0
 
+from copy import deepcopy
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import compatibility as c
+import release_pair as pair
 
 
 def finals(*tags):
@@ -18,6 +20,75 @@ def finals(*tags):
 
 
 class CompatibilityTest(unittest.TestCase):
+    def test_trial_selector_matches_exact_matrix_job_and_requires_success_for_aggregation(self):
+        row = dict(source="v0.30.0", target="v0.32.0", platform="linux-amd64", kubernetes="v1.35.0")
+        trial = "upgrade v0.30.0 v0.32.0 linux-amd64 v1.35.0"
+        url = "https://github.com/test/repo/actions/runs/1/job/2"
+        for prefix in ("", "compatibility / "):
+            job = dict(name=prefix + trial, html_url=url, conclusion=None)
+            jobs = [dict(job, name=prefix + trial + "0"), job]
+            self.assertEqual(c.trial_url(jobs, row), url)
+            for conclusion in (None, "skipped", "cancelled", "failure"):
+                job["conclusion"] = conclusion
+                with self.assertRaises(ValueError):
+                    c.trial_url(jobs, row, completed=True)
+            job["conclusion"] = "success"
+            self.assertEqual(c.trial_url(jobs, row, completed=True), url)
+            with self.assertRaises(ValueError):
+                c.trial_url(jobs + [job], row)
+
+    def test_only_complete_current_matrix_is_accepted(self):
+        plan = c.resolve("v0.11.0", finals("v0.10.0", "v0.9.0"))
+        plan["releases"] = {}
+        for i, tag in enumerate([plan["target"], *plan["sources"]]):
+            digest = "sha256:" + str(i) * 64
+            image = {"reference": "example/operator:" + tag, "digest": digest}
+            plan["releases"][tag] = dict(sha=str(i) * 40, assets={c.AGENT: digest},
+                                         components={name: {"main": image} for name in pair.STANDARD})
+        digest = hashlib.sha256((json.dumps(plan, sort_keys=True, indent=2) + "\n").encode()).hexdigest()
+        nodes = [pair.CONTROL, pair.KIND_WORKER, pair.GW_NODE, "operator-pair-vm"]
+        identity = dict(sites={s: f"10000000-0000-4000-8000-{i:012}" for i, s in
+                               enumerate(("default", "cluster", "gateway"))},
+                        nodes={n: f"20000000-0000-4000-8000-{i:012}" for i, n in enumerate(nodes)},
+                        cidrs={n: f"10.244.{i}.0/24" for i, n in enumerate(nodes)})
+        rows = []
+        for j, row in enumerate(plan["include"]):
+            checkpoints = []
+            for i, phase in enumerate(("source", "managed", "worker", "complete")):
+                release = plan["releases"][row["target" if i else "source"]]
+                components = deepcopy(release["components"])
+                for containers in components.values():
+                    containers["main"]["running"] = [containers["main"]["digest"]]
+                agents = {}
+                for role, step in (("worker", 2), ("gateway", 3)):
+                    tag = row["target" if i >= step else "source"]
+                    agents[role] = dict(version=tag, digest=plan["releases"][tag]["assets"][c.AGENT])
+                checkpoints.append(dict(phase=phase, seconds=1, components=components,
+                                        identity=deepcopy(identity), agents=agents))
+            rows.append(dict(row, checkpoints=checkpoints, schema_version=1, plan_digest=digest,
+                             sha="0" * 40, job_url=f"https://github.com/test/repo/actions/runs/1/job/{j+1}"))
+        evidence = c.aggregate(plan, rows[::-1])
+        self.assertEqual(evidence["results"], rows)
+        self.assertEqual(evidence["plan"], plan)
+        for bad in (rows[:1], rows + rows[:1], [rows[0], rows[0]]):
+            with self.assertRaises(ValueError):
+                c.aggregate(plan, bad)
+        for key in ("sha", "plan_digest", "source", "node_image", "job_url"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                c.aggregate(plan, [dict(rows[0], **{key: "stale"}), rows[1]])
+        for mutate in (lambda x: x.pop(), lambda x: x.reverse(),
+                       lambda x: x[0].update(seconds=float("nan")),
+                       lambda x: x[1]["agents"].pop("gateway"),
+                       lambda x: x[2]["agents"].update(worker=x[0]["agents"]["worker"]),
+                       lambda x: x[3]["components"].pop("gantry"),
+                       lambda x: x[3]["components"]["gantry"]["main"].update(running=[]),
+                       lambda x: x[3]["components"]["gantry"]["main"].update(running=["sha256:" + "f" * 64]),
+                       lambda x: x[2]["identity"]["nodes"].pop(pair.CONTROL)):
+            bad = deepcopy(rows)
+            mutate(bad[0]["checkpoints"])
+            with self.assertRaises(ValueError):
+                c.aggregate(plan, bad)
+
     def test_numeric_final_versions_only(self):
         releases = finals("v0.9.0", "v0.10.0", "v0.11.0-rc.1")
         self.assertEqual(c.sources("v0.11.0", releases), ["v0.10.0", "v0.9.0"])
@@ -107,7 +178,7 @@ class CompatibilityTest(unittest.TestCase):
             for name in blobs:
                 payload[name] = b"blob"
                 payload[name + ".bundle.json"] = b"signature"
-            payload[blobs[0]] = json.dumps({"images": [image]}).encode()
+            payload[blobs[0]] = json.dumps({"images": [image], "artifacts": [{"name": blobs[3]}]}).encode()
         payload["checksums.txt"] = "".join(
             f"{hashlib.sha256(payload[name]).hexdigest()}  {name}\n"
             for name in (c.CLI, c.AGENT)).encode()
@@ -122,7 +193,8 @@ class CompatibilityTest(unittest.TestCase):
                 patch.object(c, "tag_sha", return_value=sha), \
                 patch.object(c, "asset_list", return_value=assets), \
                 patch.object(c, "download", side_effect=download), \
-                patch.object(c, "verify") as verifier:
+                patch.object(c, "verify") as verifier, \
+                patch.object(pair, "release_inventory", return_value=({"gantry": ("Deployment", {"main": image})}, {})):
             root = Path(tmp) / "staged"
             verifier.side_effect = ValueError("signature rejected")
             with self.assertRaisesRegex(ValueError, "signature rejected"):
@@ -138,6 +210,35 @@ class CompatibilityTest(unittest.TestCase):
             self.assertEqual(candidate["assets"][c.AGENT], "sha256:" + hashlib.sha256(b"agent").hexdigest())
             self.assertIn("gantry-0.11.1.tgz", candidate["assets"])
             self.assertIn("v0.11.0", result["releases"])
+
+            c.revalidate(result, "v0.11.1", sha)
+            c.revalidate(result, "v0.11.1", sha, root / "v0.11.1")
+            (root / "v0.11.1" / c.CLI).write_bytes(b"stale")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                c.revalidate(result, "v0.11.1", sha, root / "v0.11.1")
+            original = assets[0]["digest"]
+            assets[0]["digest"] = "sha256:" + "0" * 64
+            with self.assertRaises(ValueError):
+                c.revalidate(result, "v0.11.1", sha)
+            assets[0]["digest"] = original
+            releases[0]["draft"] = True
+            with self.assertRaises(ValueError):
+                c.revalidate(result, "v0.11.1", sha)
+            releases[0]["draft"] = False
+            releases.extend(finals("v0.9.0", "v0.8.0"))
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                c.revalidate(c.resolve("v0.12.0", finals("v0.9.0", "v0.8.0")), "v0.12.0", sha)
+            del releases[2:]
+
+            bom = "unbounded-release-bom-v0.11.1.json"
+            asset = next(a for a in assets if a["name"] == bom)
+            original = payload[bom]
+            payload[bom] = json.dumps({"images": [image]}).encode()
+            asset["digest"] = "sha256:" + hashlib.sha256(payload[bom]).hexdigest()
+            with self.assertRaisesRegex(ValueError, "chart"):
+                c.stage(Path(tmp) / "undeclared", "v0.11.1", sha)
+            payload[bom] = original
+            asset["digest"] = "sha256:" + hashlib.sha256(original).hexdigest()
 
             payload[c.AGENT] = b"changed"
             with self.assertRaisesRegex(ValueError, "digest mismatch"):

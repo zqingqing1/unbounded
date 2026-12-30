@@ -36,6 +36,7 @@ func TestPublishRequiresResolvedRelease(t *testing.T) {
 }
 
 type workflowJob struct {
+	Uses        string            `yaml:"uses"`
 	If          string            `yaml:"if"`
 	Needs       any               `yaml:"needs"`
 	Permissions map[string]string `yaml:"permissions"`
@@ -46,6 +47,49 @@ type workflowJob struct {
 		Run  string            `yaml:"run"`
 		With map[string]string `yaml:"with"`
 	} `yaml:"steps"`
+}
+
+func TestReleaseRequiresCompatibilityEvenWithoutSoak(t *testing.T) {
+	t.Parallel()
+
+	data, err := os.ReadFile("../../.github/workflows/release-upgrade.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wf struct {
+		Jobs map[string]workflowJob `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(data, &wf); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := wf.Jobs["compatibility"]
+	if gate.Uses != "./.github/workflows/operator-release-pair.yaml" ||
+		fmt.Sprint(gate.Needs) != "[resolve verify]" || gate.Permissions["contents"] != "read" {
+		t.Error("expected read-only qualification after draft verification")
+	}
+
+	for _, name := range []string{"deploy", "publish", "publish-forced"} {
+		job := wf.Jobs[name]
+		guard, _, _ := strings.Cut(job.If, "||")
+		if !strings.Contains(fmt.Sprint(job.Needs), "compatibility") ||
+			!strings.Contains(guard, "needs.compatibility.result == 'success' &&") ||
+			!strings.Contains(guard, "needs.resolve.result == 'success' &&") ||
+			!strings.Contains(guard, "!cancelled()") {
+			t.Errorf("%s can bypass compatibility: %s", name, job.If)
+		}
+
+		var script strings.Builder
+		for _, step := range job.Steps {
+			script.WriteString(step.Run)
+		}
+
+		before, _, found := strings.Cut(script.String(), "gh release edit")
+		if !strings.Contains(before, "compatibility.py revalidate") || (name != "deploy" && !found) {
+			t.Errorf("%s must revalidate before use", name)
+		}
+	}
 }
 
 func TestReleaseUpgradeDeploysLatestDocs(t *testing.T) {

@@ -5,12 +5,15 @@
 
 import argparse
 import hashlib
+from ipaddress import ip_network
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 
 
@@ -20,6 +23,7 @@ CLI = "kubectl-unbounded-linux-amd64.tar.gz"
 AGENT = "unbounded-agent-linux-amd64"
 FINAL = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+JOB_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+/job/\d+")
 
 
 def version(tag):
@@ -119,6 +123,8 @@ def verify(folder, tag, sha):
 
 
 def stage_release(root, releases, tag, draft_sha):
+    from release_pair import release_inventory
+
     sha = tag_sha(tag)
     release = select_release(releases, tag, sha, draft_sha)
     assets = asset_list(release["id"])
@@ -149,15 +155,26 @@ def stage_release(root, releases, tag, draft_sha):
     for name in (CLI, AGENT):
         if f"{digests[name].removeprefix('sha256:')}  {name}" not in checksums:
             raise ValueError(f"missing signed checksum for {tag}: {name}")
-    images = json.loads((folder / bom).read_text())["images"]
+    manifest = json.loads((folder / bom).read_text())
+    if chart in by_name and chart not in {a["name"] for a in manifest.get("artifacts", [])}:
+        raise ValueError(f"undeclared chart for {tag}")
+    images = manifest["images"]
     if not images or not all(i["reference"] and DIGEST.fullmatch(i["digest"]) for i in images):
         raise ValueError(f"missing image identity for {tag}")
-    return {"sha": sha, "id": release["id"], "images": images, "assets": digests}
+    result = {"sha": sha, "id": release["id"], "images": images, "assets": digests,
+              "inventory": {name: a["digest"] for name, a in by_name.items()}}
+    workloads, _ = release_inventory(folder, result)
+    result["components"] = {name: containers for name, (_, containers) in workloads.items()}
+    return result
 
 
 def resolve(target, releases):
     platforms = json.loads(Path(__file__).with_name("platforms.json").read_text())
     return plan(target, releases, platforms)
+
+
+def encode(value):
+    return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
 
 def stage(root, target, draft_sha=None):
@@ -169,8 +186,116 @@ def stage(root, target, draft_sha=None):
         for tag in [target, *result["sources"]]
     }
     path = root / "plan.json"
-    path.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n")
+    path.write_bytes(encode(result))
     return sha256(path)
+
+
+def revalidate(plan, target, draft_sha, dist=None):
+    releases = release_list()
+    current = resolve(target, releases)
+    if any(plan[key] != value for key, value in current.items()):
+        raise ValueError("qualification baseline or platform changed")
+    for tag in [*current["sources"], target]:
+        frozen = plan["releases"][tag]
+        sha = tag_sha(tag)
+        live = select_release(releases, tag, sha, draft_sha if tag == target else None)
+        assets = asset_list(live["id"])
+        if (sha != frozen["sha"] or live["id"] != frozen["id"] or
+                len(assets) != len(frozen["inventory"]) or
+                {a["name"]: a["digest"] for a in assets} != frozen["inventory"]):
+            raise ValueError(f"qualified release changed: {tag}")
+    if dist:
+        for name, expected in plan["releases"][target]["assets"].items():
+            if name != AGENT:
+                check_digest(dist / name, expected)
+
+
+def validate_checkpoint(check, index, plan, row):
+    from release_pair import CONTROL, KIND_WORKER, GW_NODE, PHASES, running_digest
+
+    if (set(check) != {"phase", "seconds", "agents", "components", "identity"} or
+            check["phase"] != PHASES[index] or type(check["seconds"]) not in (float, int)
+            or not math.isfinite(check["seconds"]) or check["seconds"] < 0):
+        raise ValueError("invalid checkpoint")
+    identity = check["identity"]
+    names = {CONTROL, KIND_WORKER, GW_NODE, "operator-pair-vm"}
+    if (set(identity) != {"nodes", "sites", "cidrs"} or set(identity["nodes"]) != names
+            or set(identity["sites"]) != {"cluster", "gateway", "default"}
+            or set(identity["cidrs"]) != names
+            or len({ip_network(c) for c in identity["cidrs"].values()}) != 4
+            or not all(re.fullmatch(r"[0-9a-f-]{36}", uid) for uid in
+                       [*identity["sites"].values(), *identity["nodes"].values()])):
+        raise ValueError("invalid Site or Node identity")
+    expected = {}
+    for role, step in (("worker", 2), ("gateway", 3)):
+        tag = row["target" if index >= step else "source"]
+        expected[role] = {"version": tag, "digest": plan["releases"][tag]["assets"][AGENT]}
+    if check["agents"] != expected:
+        raise ValueError("wrong guest identity")
+    workloads = plan["releases"][row["target" if index else "source"]]["components"]
+    if check["components"].keys() != workloads.keys():
+        raise ValueError("incomplete workload evidence")
+    for name, images in workloads.items():
+        observed = check["components"][name]
+        if observed.keys() != images.keys():
+            raise ValueError("incomplete container evidence")
+        for container, image in images.items():
+            actual = observed[container]
+            running = actual["running"]
+            if (actual != dict(reference=image["reference"], digest=image["digest"], running=running)
+                    or not isinstance(running, list) or not running or len(set(running)) != len(running)
+                    or not all(DIGEST.fullmatch(d) and running_digest(image, d) == d for d in running)):
+                raise ValueError("wrong running image evidence")
+
+
+def trial_url(jobs, row, completed=False):
+    name = "upgrade {source} {target} {platform} {kubernetes}".format(**row)
+    # Reusable workflow jobs have a caller prefix; dispatch jobs do not.
+    matches = [j for j in jobs if j["name"].split(" / ")[-1] == name]
+    if (len(matches) != 1 or not JOB_URL.fullmatch(matches[0]["html_url"])
+            or (completed and matches[0]["conclusion"] != "success")):
+        raise ValueError(f"missing, ambiguous or unsuccessful trial: {name}")
+    return matches[0]["html_url"]
+
+
+def aggregate(plan: dict, results: list[dict]) -> dict:
+    from release_pair import PHASES
+
+    digest = hashlib.sha256(encode(plan)).hexdigest()
+    ordered = []
+    urls = set()
+    if not plan["include"] or len(results) != len(plan["include"]):
+        raise ValueError("incomplete matrix")
+    try:
+        for row in plan["include"]:
+            result, = [r for r in results if all(r[k] == v for k, v in row.items())]
+            url, checks = result["job_url"], result["checkpoints"]
+            if (url in urls or not JOB_URL.fullmatch(url)
+                    or result != dict(row, schema_version=1, sha=plan["releases"][row["target"]]["sha"],
+                                      plan_digest=digest, job_url=url, checkpoints=checks)
+                    or not isinstance(checks, list) or len(checks) != len(PHASES)):
+                raise ValueError("stale or incomplete trial")
+            for i, check in enumerate(checks):
+                validate_checkpoint(check, i, plan, row)
+                if check["identity"] != checks[0]["identity"]:
+                    raise ValueError("trial identity changed")
+            ordered.append(result)
+            urls.add(url)
+    except (KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        raise ValueError("invalid trial evidence") from exc
+    return {"schema_version": 1, "plan": plan, "plan_digest": digest, "results": ordered}
+
+
+def collect(root, digest, directory, jobs):
+    path = root / "plan.json"
+    check_digest(path, "sha256:" + digest)
+    plan = json.loads(path.read_text())
+    results = [json.loads((d / "operator-pair.json").read_text()) for d in directory.iterdir()]
+    evidence = aggregate(plan, results)
+    for result in evidence["results"]:
+        if trial_url(jobs, result, completed=True) != result["job_url"]:
+            raise ValueError("trial is not from the current attempt")
+    Path("compatibility.json").write_bytes(encode(evidence))
 
 
 def unpack(root, digest, source, target):
@@ -203,6 +328,17 @@ def main():
     prepare.add_argument("root", type=Path)
     prepare.add_argument("target")
     prepare.add_argument("--draft-sha", help="Require an upstream draft at this exact commit")
+    commands.add_parser("trial-url").add_argument("row", type=json.loads)
+    gather = commands.add_parser("aggregate")
+    gather.add_argument("root", type=Path)
+    gather.add_argument("digest")
+    gather.add_argument("directory", type=Path)
+    live = commands.add_parser("revalidate")
+    live.add_argument("evidence", type=Path)
+    live.add_argument("digest")
+    live.add_argument("target")
+    live.add_argument("draft_sha")
+    live.add_argument("--dist", type=Path)
     extract = commands.add_parser("unpack")
     extract.add_argument("root", type=Path)
     extract.add_argument("digest")
@@ -213,6 +349,15 @@ def main():
         print(json.dumps(resolve(args.target, release_list())))
     elif args.command == "stage":
         print(stage(args.root, args.target, args.draft_sha))
+    elif args.command in ("aggregate", "trial-url"):
+        jobs = [json.loads(line) for line in sys.stdin]
+        if args.command == "trial-url":
+            print(trial_url(jobs, args.row))
+        else:
+            collect(args.root, args.digest, args.directory, jobs)
+    elif args.command == "revalidate":
+        check_digest(args.evidence, "sha256:" + args.digest)
+        revalidate(json.loads(args.evidence.read_text())["plan"], args.target, args.draft_sha, args.dist)
     else:
         unpack(args.root, args.digest, args.source, args.target)
 

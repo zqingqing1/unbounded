@@ -180,6 +180,8 @@ jobs:
           ]:
               pool = pair.VM_POOL if label == "control" else pair.CONTROL_POOL
               for command in (["ip", "-4", "route", "get", str(ip_network(pool)[1])],
+                              ["sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.geneve0.rp_filter"],
+                              ["ip", "-s", "link", "show", "dev", "geneve0"],
                               ["ip", "-4", "route", "get", pod],
                               ["ip", "-4", "route", "get", host],
                               ["sysctl", "-n", "net.ipv4.ip_forward"]):

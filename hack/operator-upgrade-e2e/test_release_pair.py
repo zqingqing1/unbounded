@@ -141,6 +141,9 @@ class QualificationTest(unittest.TestCase):
 
         for phase in ("before", "after"):
             def run(*args, **kwargs):
+                if args[0] == "ssh":
+                    self.assertEqual(args[-1], "10.244.0.1")
+                    return "10.244.0.1 dev unbounded0 src 10.244.2.1"
                 self.assertIn("http://192.168.100.10:9998/status/json", args)
                 return json.dumps(data)
 
@@ -154,9 +157,9 @@ class QualificationTest(unittest.TestCase):
                       patch.object(pair, "kubectl", return_value="")):
                     if changes:
                         with self.assertRaises(RuntimeError):
-                            pair.workloads(phase, "agent-e2e")
+                            pair.workloads(phase, "agent-e2e", ["ssh", "vm"])
                     else:
-                        pair.workloads(phase, "agent-e2e")
+                        pair.workloads(phase, "agent-e2e", ["ssh", "vm"])
 
     def test_gateway_failure_distinguishes_missing_interface_and_health_without_dumping_status(self):
         peer = {"name": pair.CONTROL, "peerType": "gateway", "siteName": "cluster",
@@ -169,6 +172,16 @@ class QualificationTest(unittest.TestCase):
             with patch.object(pair, "run", return_value=json.dumps(status)), self.assertRaisesRegex(RuntimeError, reason) as error:
                 pair.check_vm_network("vm")
             self.assertNotIn("not-for-logs", str(error.exception))
+
+    def test_gateway_baseline_rejects_kindnet_route_even_if_peer_is_up(self):
+        for route in ("10.244.0.1 via 192.168.100.2 dev ens3 src 192.168.100.10",
+                      "10.244.0.1 dev unbounded0 src 10.244.2.1"):
+            with patch.object(pair, "run", return_value=route):
+                if "ens3" in route:
+                    with self.assertRaisesRegex(RuntimeError, "bypasses unbounded0"):
+                        pair.check_health_route(["ssh", "vm"])
+                else:
+                    pair.check_health_route(["ssh", "vm"])
 
     def test_health_diagnostics_compare_both_gateway_ips_without_printing_peer_keys(self):
         peer = {"name": pair.CONTROL, "peerType": "gateway", "siteName": "cluster",
@@ -208,4 +221,4 @@ wget() {{ test "$4" = http://10.244.0.9:8080/ && echo '{body}'; }}
                    "status": {"podIP": pod_ip, "conditions": [{"type": "Ready", "status": "True"}]}}
             with (patch.object(pair, "kubectl"), patch.object(pair, "get", side_effect=[pod]),
                   self.assertRaises(RuntimeError)):
-                pair.workloads("before", "agent-e2e")
+                pair.workloads("before", "agent-e2e", ["ssh", "vm"])

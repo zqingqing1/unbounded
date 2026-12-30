@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 
@@ -175,6 +176,13 @@ def report_gateway(vm):
                   "health enabled:", health.get("enabled"), "state:", health.get("status"))
 
 
+def check_health_route(ssh):
+    endpoint = str(ip_network(CONTROL_POOL)[1])
+    route = run(*ssh, "ip", "-4", "route", "get", endpoint, timeout=10).split()
+    require(any(key == "dev" and value == "unbounded0" for key, value in zip(route, route[1:])),
+            "VM gateway health route bypasses unbounded0")
+
+
 def check_vm_network(vm):
     # Query the host-network agent directly, not a controller cache or kindnet.
     status = network_status(VM_IP)
@@ -215,7 +223,7 @@ exit "$rc"
 """, "probe", service_ip, remote_ip, phase]
 
 
-def workloads(phase, vm):
+def workloads(phase, vm, ssh):
     # Fresh Pods per phase ensure both nodes can still set up Pod networking.
     for role, node, command in (
         ("server", CONTROL, ["sh", "-ec", f"mkdir /www; echo {phase} > /www/index.html; exec httpd -f -p 8080 -h /www"]),
@@ -249,7 +257,12 @@ def workloads(phase, vm):
                 f"invalid {role} placement, Pod IP or readiness")
         if role == "server":
             remote_ip = live["status"]["podIP"]
-    wait(lambda: check_vm_network(vm), seconds=600)
+
+    def gateway_ready():
+        check_health_route(ssh)
+        check_vm_network(vm)
+
+    wait(gateway_ready, seconds=600)
 
 
 def install(cli, config):
@@ -305,7 +318,10 @@ def main():
     current, vm = wait(lambda: snapshot(tag), seconds=600)
     if phase == "after":
         check_identity(json.loads(state.read_text()), current)
-    workloads(phase, vm)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent" / "e2e-kind"))
+    import e2e as harness
+
+    workloads(phase, vm, ["ssh", *harness.SSH_OPTS, harness.SSH_TARGET])
     check_identity(current, wait(lambda: snapshot(tag), seconds=600)[0])
     if phase == "before":
         state.write_text(json.dumps(current))

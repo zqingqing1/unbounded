@@ -5,6 +5,7 @@
 
 import argparse
 from functools import cache
+import hashlib
 from ipaddress import ip_address, ip_network
 import json
 import os
@@ -19,6 +20,20 @@ from compatibility import AGENT, DIGEST, check_digest
 PHASES = ("source", "managed", "worker", "complete")
 STANDARD = {"unbounded-operator", "unbounded-net-controller", "unbounded-net-node",
             "machina-controller", "gantry", "token-refresher"}
+# These standalone or opt-in workloads are not installed by the standard Sites.
+EXCLUDED = {("Deployment", "azure-machine-ops-controller"), ("DaemonSet", "gantry-overlaybd-config"),
+            ("Deployment", "inventory-viewer"), ("Deployment", "inventory-aggregator"),
+            ("CronJob", "inventory-inspector"), ("Deployment", "centerpivot"), ("DaemonSet", "centerpivot-node-info")}
+CONFIGS = {
+    "unbounded-operator-config": ("operator", ["unbounded-operator"]),
+    "machina-config": ("machina", ["machina-controller"]),
+    "unbounded-net-config": ("net", ["unbounded-net-controller", "unbounded-net-node"]),
+    "token-refresher": ("token-refresher", ["token-refresher"]),
+    "gantry-config": ("gantry", ["gantry"]),
+}
+SERVICES = {"unbounded-operator-webhook": "unbounded-operator", "machina-controller": "machina-controller",
+            "unbounded-net-controller": "unbounded-net-controller"}
+BINDING = "unbounded-bootstrapper-node-autoapprove"
 CONTROL = "operator-pair-control-plane"
 KIND_WORKER = "operator-pair-worker"
 GATEWAY = "unbounded-cloud.io/unbounded-net-gateway"
@@ -79,6 +94,9 @@ def ready(obj):
 def check_node(node, site, ip, pool):
     status = node["status"]
     version = os.environ["PAIR_KUBERNETES"]
+    info = status.get("nodeInfo", {})
+    require((info.get("operatingSystem"), info.get("architecture")) == ("linux", "amd64"),
+            f"{site} node must run linux/amd64")
     require(ready(node) and status["nodeInfo"]["kubeletVersion"] == version,
             f"{site} node must be Ready with kubelet {version}")
     addresses = [a["address"] for a in status.get("addresses", []) if a["type"] == "InternalIP"]
@@ -134,11 +152,21 @@ def inventory(documents, images, expected=STANDARD):
     bom = {i["reference"]: i for i in images}
     result = {}
     for doc in documents:
-        if not doc or doc.get("kind") not in ("Deployment", "DaemonSet"):
+        if not doc:
+            continue
+        kind = doc["kind"]
+        if kind not in ("Deployment", "DaemonSet", "StatefulSet", "ReplicaSet",
+                        "ReplicationController", "Pod", "Job", "CronJob"):
+            spec = doc.get("spec") or {}
+            require(not kind.endswith("List") and "containers" not in spec
+                    and "containers" not in spec.get("template", {}).get("spec", {}),
+                    f"unclassified release workload format: {kind}")
             continue
         name = doc["metadata"]["name"]
-        if name not in expected:
+        if (doc["kind"], name) in EXCLUDED:
             continue
+        require(name in expected and doc["kind"] in ("Deployment", "DaemonSet"),
+                f"unclassified release workload: {doc['kind']}/{name}")
         require(name not in result, f"duplicate release manifest: {name}")
         template = containers(doc["spec"]["template"]["spec"])
         require(template and all(ref in bom for ref in template.values()), f"{name}: image absent from BOM")
@@ -153,11 +181,19 @@ def release_inventory(folder, release):
     archive = folder / f"unbounded-manifests-{folder.name}.tar.gz"
     check_digest(archive, release["assets"][archive.name])
     with tarfile.open(archive, "r:gz") as tar:
-        # Artifact streaming, Racer, Metalman and CenterPivot are not enabled.
-        documents = (doc for member in tar if member.isfile() and member.name.endswith(".yaml")
-                     and "/crd/" not in member.name and "/examples/" not in member.name
-                     for doc in yaml.safe_load_all(tar.extractfile(member)))
-        return inventory(documents, release["images"])
+        documents = [doc for member in tar if member.isfile() and member.name.endswith((".yaml", ".yml"))
+                     and "/examples/" not in member.name
+                     for doc in yaml.safe_load_all(tar.extractfile(member)) if doc]
+    required = {("ConfigMap", n) for n in CONFIGS} | {("Service", n) for n in SERVICES}
+    required.add(("ClusterRoleBinding", BINDING))
+    resources = {}
+    for doc in documents:
+        key = (doc["kind"], doc["metadata"]["name"])
+        if key in required:
+            require(key not in resources, f"duplicate release resource: {key}")
+            resources[key] = doc
+    require(resources.keys() == required, f"missing release resources: {required - resources.keys()}")
+    return inventory(documents, release["images"]), resources
 
 
 def controller(obj):
@@ -201,6 +237,14 @@ def running_digest(image, image_id):
     return digest
 
 
+def owned_pods(obj, objects):
+    uid = obj["metadata"]["uid"]
+    owners = {uid}
+    if obj["kind"] == "Deployment":
+        owners = {r["metadata"]["uid"] for r in objects if r["kind"] == "ReplicaSet" and controller(r) == uid}
+    return [p for p in objects if p["kind"] == "Pod" and controller(p) in owners]
+
+
 def managed(expected, objects):
     resources = [o for o in objects if o["kind"] in ("Deployment", "DaemonSet", "StatefulSet")]
     workloads = {o["metadata"]["name"]: o for o in resources}
@@ -212,10 +256,7 @@ def managed(expected, objects):
         require(obj["kind"] == kind, f"{name}: wrong workload kind")
         template = {key: image["reference"] for key, image in images.items()}
         desired = rollout(obj, template)
-        owners = {obj["metadata"]["uid"]}
-        if kind == "Deployment":
-            owners = {r["metadata"]["uid"] for r in objects if r["kind"] == "ReplicaSet" and controller(r) in owners}
-        pods = [p for p in objects if p["kind"] == "Pod" and controller(p) in owners]
+        pods = owned_pods(obj, objects)
         require(len(pods) == desired, f"{name}: missing or extra owned pods")
         if kind == "DaemonSet":
             require({p["spec"].get("nodeName") for p in pods} == {CONTROL, KIND_WORKER, GW_NODE, "operator-pair-vm"},
@@ -277,6 +318,95 @@ def check_gateway():
                 f"{site}: unexpected gateway assignment")
 
 
+def check_service(service, spec, pods, slices):
+    name = service["metadata"]["name"]
+    selector = spec.get("selector") or {}
+    live = service["spec"]
+    require((live.get("selector") or {}) == selector and live.get("ports") == spec["ports"]
+            and live.get("type", "ClusterIP") == spec.get("type", "ClusterIP"), f"{name}: Service drift")
+    # The selectorless net Service publishes just the leader, not every replica.
+    for port in spec["ports"]:
+        backends = set()
+        for pod in pods:
+            require(ready(pod) and selector.items() <= pod["metadata"].get("labels", {}).items(),
+                    f"{name}: selector misses a ready pod")
+            target = port["targetPort"]
+            for container in pod["spec"]["containers"]:
+                for p in container.get("ports", []):
+                    if target in (p.get("name"), p["containerPort"]) and p.get("protocol", "TCP") == port["protocol"]:
+                        backends.add((pod["metadata"]["uid"], pod["status"]["podIP"], p["containerPort"]))
+        found = set()
+        for item in slices:
+            meta = item["metadata"]
+            if meta.get("labels", {}).get("kubernetes.io/service-name") != name or meta.get("deletionTimestamp"):
+                continue
+            for p in item.get("ports") or []:
+                if p.get("name") != port["name"] or p.get("protocol", "TCP") != port["protocol"]:
+                    continue
+                for endpoint in item.get("endpoints") or []:
+                    if endpoint.get("conditions", {}).get("ready") is False:
+                        continue
+                    ref = endpoint.get("targetRef") or {}
+                    require(ref.get("kind") == "Pod", f"{name}: endpoint does not target a Pod")
+                    found.update((ref.get("uid"), ip, p["port"]) for ip in endpoint["addresses"])
+        require(found and found <= backends and (not selector or len(found) == len(pods)),
+                f"{name}: missing or stale ready endpoints")
+
+
+def check_config(config, manifest, component, consumers):
+    name = config["metadata"]["name"]
+    data = config.get("data") or {}
+    expected = manifest["data"]
+    if component == "machina":
+        import yaml
+
+        # The operator rewrites just the advertised endpoint, reformatting the YAML.
+        info = get("configmap/cluster-info", "-n", "kube-public")
+        endpoint = yaml.safe_load(info["data"]["kubeconfig"])["clusters"][0]["cluster"]["server"]
+        desired = yaml.safe_load(expected["config.yaml"])
+        desired["apiServerEndpoint"] = endpoint
+        require(data.keys() == expected.keys() and yaml.safe_load(data["config.yaml"]) == desired,
+                "machina: incorrect advertised endpoint or config")
+    else:
+        require(data == expected, f"{name}: stale config")
+    require(config.get("binaryData") == manifest.get("binaryData"), f"{name}: unexpected binary config")
+
+    # Go encoding/json sorts maps but retains struct field order and nil maps.
+    def encode(values):
+        return json.dumps(values, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+    payload = encode(data)
+    if component not in ("operator", "token-refresher"):
+        payload = '{"data":' + payload + ',"binaryData":' + encode(config.get("binaryData")) + '}'
+    for char in "&<>\u2028\u2029":
+        payload = payload.replace(char, f"\\u{ord(char):04x}")
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    key = f"unbounded-cloud.io/{component}-config-hash"
+    require(consumers and all(c["metadata"].get("annotations", {}).get(key) == digest for c in consumers),
+            f"{name}: stale rollout hash")
+
+
+def check_resources(resources, objects):
+    workloads = {o["metadata"]["name"]: o for o in objects if o["kind"] in ("Deployment", "DaemonSet")}
+    slices = get("endpointslices.discovery.k8s.io", "-n", SYSTEM)["items"]
+    for (kind, name), manifest in resources.items():
+        live = get(f"{kind.lower()}/{name}", "-n", SYSTEM)
+        require(not live["metadata"].get("deletionTimestamp"), f"deleting {name}")
+        if kind == "Service":
+            pods = owned_pods(workloads[SERVICES[name]], objects)
+            check_service(live, manifest["spec"], pods, slices)
+        elif kind == "ConfigMap":
+            component, names = CONFIGS[name]
+            consumers = []
+            for workload in names:
+                obj = workloads[workload]
+                consumers.extend([obj["spec"]["template"], *owned_pods(obj, objects)])
+            check_config(live, manifest, component, consumers)
+        else:
+            require(live.get("roleRef") == manifest["roleRef"] and live.get("subjects") == manifest["subjects"],
+                    "bootstrap binding drift")
+
+
 def snapshot(expected):
     nodes = get("nodes")["items"]
     vm = worker(nodes, set(run("kind", "get", "nodes", "--name", "operator-pair").split()))
@@ -285,18 +415,22 @@ def snapshot(expected):
             and {p["spec"].get("nodeName") for p in kindnet} == {CONTROL, KIND_WORKER},
             "kindnet must run only on the two kind nodes")
     objects = get("deployments,daemonsets,statefulsets,replicasets,pods", "-n", SYSTEM)["items"]
-    components = managed(expected, objects)
-    for resource in ("configmap/gantry-config", "configmap/machina-config", "configmap/unbounded-net-config",
-                     "configmap/token-refresher", "service/machina-controller", "service/unbounded-net-controller",
-                     "clusterrolebinding/unbounded-bootstrapper-node-autoapprove"):
-        require(not get(resource, "-n", SYSTEM)["metadata"].get("deletionTimestamp"), f"deleting {resource}")
+    workloads, resources = expected
+    components = managed(workloads, objects)
+    check_resources(resources, objects)
     check_gateway()
     return identity(sites(reconciled=True), nodes), vm, components
 
 
-def network_status(address):
+def poll_timeout(deadline):
+    remaining = 10 if deadline is None else deadline - time.monotonic()
+    require(remaining > 0, "health poll expired")
+    return min(10, remaining)
+
+
+def network_status(address, deadline=None):
     raw = run("curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "10",
-              f"http://{address}:9998/status/json")
+              f"http://{address}:9998/status/json", timeout=poll_timeout(deadline))
     try:
         status = json.loads(raw)
         require(isinstance(status, dict), "invalid net-node status")
@@ -327,16 +461,16 @@ def report_gateway(vm):
                   "rx bytes:", tunnel.get("rxBytes"), "tx bytes:", tunnel.get("txBytes"))
 
 
-def check_health_route(ssh, pool="PAIR_GATEWAY_CIDR"):
+def check_health_route(ssh, pool="PAIR_GATEWAY_CIDR", deadline=None):
     endpoint = str(ip_network(os.environ[pool])[1])
-    route = run(*ssh, "ip", "-4", "route", "get", endpoint, timeout=10).split()
+    route = run(*ssh, "ip", "-4", "route", "get", endpoint, timeout=poll_timeout(deadline)).split()
     require(any(key == "dev" and value == "unbounded0" for key, value in zip(route, route[1:])),
             "VM gateway health route bypasses unbounded0")
 
 
-def check_vm_network(vm):
+def check_vm_network(vm, deadline=None):
     # Query the host-network agent directly, not a controller cache or kindnet.
-    status = network_status(VM_IP)
+    status = network_status(VM_IP, deadline)
     info = status.get("nodeInfo") or {}
     require(info.get("name") == vm and info.get("siteName") == "default",
             "net-node status did not identify the VM and Site")
@@ -357,12 +491,12 @@ def check_vm_network(vm):
     raise RuntimeError("VM net-node: dedicated gateway health check is not up")
 
 
-def healthy(vm, worker_ssh, gateway_ssh):
+def healthy(vm, worker_ssh, gateway_ssh, deadline=None):
     try:
-        check_health_route(worker_ssh)
-        check_health_route(gateway_ssh, "PAIR_WORKER_CIDR")
-        check_vm_network(vm)
-        status = network_status(GW_IP)
+        check_health_route(worker_ssh, deadline=deadline)
+        check_health_route(gateway_ssh, "PAIR_WORKER_CIDR", deadline=deadline)
+        check_vm_network(vm, deadline)
+        status = network_status(GW_IP, deadline)
         info = status.get("nodeInfo") or {}
         peers = [p for p in status.get("peers") or [] if p.get("name") in (vm, vm + "/assignment/gw-main")
                  and p.get("siteName") == "default" and (p.get("tunnel") or {}).get("protocol") == "WireGuard"]
@@ -384,13 +518,18 @@ def health_streak(samples):
 
 
 def wait_healthy(vm, worker_ssh, gateway_ssh):
-    deadline = time.monotonic() + 600
+    start = time.monotonic()
     samples = []
-    while time.monotonic() < deadline:
-        samples.append(healthy(vm, worker_ssh, gateway_ssh))
-        if health_streak(samples) >= 3 and time.monotonic() <= deadline:
+    for tick in range(1, 121):
+        deadline = start + tick * 5
+        if time.monotonic() >= deadline:
+            samples.append(False)
+            continue
+        ok = healthy(vm, worker_ssh, gateway_ssh, deadline)
+        samples.append(ok and time.monotonic() <= deadline)
+        if health_streak(samples) >= 3:
             return
-        time.sleep(5)
+        time.sleep(max(0, deadline - time.monotonic()))
     raise RuntimeError("bidirectional overlay health did not stabilize in ten minutes")
 
 

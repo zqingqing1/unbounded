@@ -18,7 +18,7 @@ def node(name, ip, site, pool):
         "metadata": {"name": name, "labels": labels, "uid": name + "-uid"},
         "spec": {"podCIDR": pool},
         "status": {"conditions": [{"type": "Ready", "status": "True"}],
-                   "nodeInfo": {"kubeletVersion": "v1.35.0"},
+                   "nodeInfo": {"kubeletVersion": "v1.35.0", "operatingSystem": "linux", "architecture": "amd64"},
                    "addresses": [{"type": "InternalIP", "address": ip}]},
     }
 
@@ -49,6 +49,60 @@ class QualificationTest(unittest.TestCase):
         self.vm["status"]["conditions"] = []
         with self.assertRaises(RuntimeError):
             pair.worker(self.nodes, self.kinds)
+
+    def test_node_platform_comes_from_kubelet_not_matrix(self):
+        for candidate, field, bad in ((self.cp, "architecture", "arm64"), (self.vm, "operatingSystem", "windows")):
+            with patch.dict(candidate["status"]["nodeInfo"], {field: bad}), self.assertRaises(RuntimeError):
+                pair.worker(self.nodes, self.kinds)
+
+    def test_unknown_release_workloads_require_explicit_classification(self):
+        excluded = {"kind": "CronJob", "metadata": {"name": "inventory-inspector"}}
+        self.assertEqual(pair.inventory([excluded], [], set()), {})
+        for kind in ("Deployment", "DaemonSet", "StatefulSet", "Job", "CronJob", "Pod"):
+            with self.subTest(kind=kind), self.assertRaises(RuntimeError):
+                pair.inventory([excluded, {"kind": kind, "metadata": {"name": "new-required"}}], [], set())
+        custom = {"kind": "NewController", "metadata": {"name": "new-required"},
+                  "spec": {"template": {"spec": {"containers": [{"name": "worker", "image": "unknown"}]}}}}
+        with self.assertRaises(RuntimeError):
+            pair.inventory([custom], [], set())
+        with self.assertRaises(RuntimeError):
+            pair.inventory([{"kind": "List", "items": [custom]}], [], set())
+
+    def test_service_requires_release_selector_and_owned_ready_endpoint(self):
+        spec = {"selector": {"app": "machina-controller"},
+                "ports": [{"name": "metrics", "port": 8080, "targetPort": "metrics", "protocol": "TCP"}]}
+        service = {"metadata": {"name": "machina-controller"}, "spec": spec}
+        pod = {"metadata": {"uid": "live", "labels": {"app": "machina-controller"}},
+               "status": {"podIP": "10.244.0.5", "conditions": [{"type": "Ready", "status": "True"}]},
+               "spec": {"containers": [{"ports": [{"name": "metrics", "containerPort": 8080}]}]}}
+        endpoint = {"addresses": ["10.244.0.5"], "conditions": {"ready": True},
+                    "targetRef": {"kind": "Pod", "uid": "live"}}
+        slices = [{"metadata": {"labels": {"kubernetes.io/service-name": "machina-controller"}},
+                   "ports": [{"name": "metrics", "port": 8080}], "endpoints": [endpoint]}]
+        pair.check_service(service, spec, [pod], slices)
+        for obj, change in ((service, {"spec": dict(spec, selector={"app": "stale"})}),
+                            (endpoint["targetRef"], {"uid": "previous"}), (endpoint["conditions"], {"ready": False})):
+            with patch.dict(obj, change), self.assertRaises(RuntimeError):
+                pair.check_service(service, spec, [pod], slices)
+        # Net has no selector: only the elected leader registers a backend.
+        del spec["selector"]
+        spec["ports"][0]["targetPort"] = 8080
+        standby = dict(pod, metadata={"uid": "standby"})
+        pair.check_service(service, spec, [pod, standby], slices)
+        with self.assertRaises(RuntimeError):
+            pair.check_service(service, spec, [pod, standby], [])
+
+    def test_config_must_match_manifest_and_workload_hash(self):
+        for component, name, digest in (
+                ("net", "unbounded-net-config", "e27b09f7b68b07453ded317eb550ffe6edbeddf8f77115bcfad1b8035da9aa5e"),
+                ("token-refresher", "token-refresher", "ba71ee9a6205e2e6c51dd6599ff9a3fcbdd1f33a8a851207ded5e95baacbfd3e")):
+            config = {"metadata": {"name": name}, "data": {"config.yaml": "ok"}}
+            template = {"metadata": {"annotations": {f"unbounded-cloud.io/{component}-config-hash": digest}}}
+            pair.check_config(config, config, component, [template])
+            for live, consumer in ((dict(config, data={"config.yaml": "stale"}), template),
+                                   (config, {"metadata": {"annotations": {}}})):
+                with self.assertRaises(RuntimeError):
+                    pair.check_config(live, config, component, [consumer])
 
     def test_gateway_must_be_the_dedicated_vm_not_kind(self):
         with patch.dict(self.cp["metadata"]["labels"], {pair.GATEWAY: "true"}), self.assertRaises(RuntimeError):
@@ -206,6 +260,28 @@ class QualificationTest(unittest.TestCase):
             with patch.object(pair, "healthy", return_value=False), self.assertRaises(RuntimeError):
                 pair.wait_healthy("vm", [], [])
             self.assertEqual(now[0], 625)
+
+    def test_slow_samples_use_fixed_start_times_and_share_deadline(self):
+        now, starts = [0], []
+
+        def advance(seconds):
+            now[0] += seconds
+
+        def slow(*args, **kwargs):
+            starts.append(now[0])
+            advance(2)
+            return len(starts) <= 3
+
+        with (patch.object(pair.time, "monotonic", lambda: now[0]), patch.object(pair.time, "sleep", advance),
+              patch.object(pair, "healthy", slow)):
+            pair.wait_healthy("vm", [], [])
+            self.assertEqual(starts, [0, 5, 10])
+            with self.assertRaises(RuntimeError):
+                pair.wait_healthy("vm", [], [])
+            self.assertEqual(now[0], 612)
+            self.assertEqual(pair.poll_timeout(613), 1)
+            with self.assertRaises(RuntimeError):
+                pair.poll_timeout(612)
 
     def test_oci_index_allows_only_pinned_linux_amd64_child(self):
         amd, arm = "sha256:" + "1" * 64, "sha256:" + "2" * 64

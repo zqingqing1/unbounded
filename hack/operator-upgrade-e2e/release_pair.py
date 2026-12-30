@@ -413,6 +413,65 @@ def check_resources(resources, objects):
                     "bootstrap binding drift")
 
 
+def check_proxies(nodes, objects):
+    # Net creates a DaemonSet for each Site with allocation enabled, even
+    # when the provider covers every node and the fallback must stay idle.
+    app = "unbounded-net-kube-proxy"
+    managed_label = "net.unbounded-cloud.io/kube-proxy"
+    site = "unbounded-cloud.io/site"
+    matches = [o for o in objects if o["kind"] == "DaemonSet" and o["metadata"]["name"] == app + "-cluster"]
+    require(len(matches) == 1, "expected exactly one cluster fallback kube-proxy DaemonSet")
+    fallback = matches[0]
+    meta, spec, status = fallback["metadata"], fallback["spec"], fallback.get("status", {})
+    selector = {"app.kubernetes.io/name": app, site: "cluster"}
+    labels = {**selector, "app.kubernetes.io/component": "kube-proxy"}
+    template = spec["template"]
+    pod_spec = template["spec"]
+    require(not meta.get("deletionTimestamp") and status.get("observedGeneration") == meta["generation"]
+            and labels.items() <= meta.get("labels", {}).items()
+            and labels.items() <= template["metadata"].get("labels", {}).items()
+            and spec["selector"] == {"matchLabels": selector}
+            and pod_spec.get("nodeSelector") == {site: "cluster", managed_label: "managed"}
+            and not pod_spec.get("affinity") and pod_spec.get("hostNetwork") is True
+            and pod_spec.get("serviceAccountName") == app, "invalid cluster fallback kube-proxy template")
+    require(all(status.get(key) == 0 for key in ("desiredNumberScheduled", "currentNumberScheduled",
+                                                "numberMisscheduled", "numberReady"))
+            and all(status.get(key, 0) == 0 for key in ("updatedNumberScheduled", "numberAvailable", "numberUnavailable"))
+            and all(managed_label not in n["metadata"]["labels"] for n in nodes),
+            "fallback kube-proxy must not target any node")
+    for obj in objects:
+        if obj["kind"] == "Pod":
+            require(controller(obj) != meta["uid"] and obj["metadata"].get("labels", {}).get("app.kubernetes.io/name") != app
+                    and "kube-proxy" not in containers(obj["spec"]), "unexpected fallback kube-proxy pod")
+
+    provider = get("daemonset/kube-proxy", "-n", "kube-system")
+    provider_labels = {"k8s-app": "kube-proxy"}
+    provider_template = provider["spec"]["template"]
+    provider_spec = provider_template["spec"]
+    require(provider["spec"]["selector"] == {"matchLabels": provider_labels}
+            and provider_labels.items() <= provider_template["metadata"]["labels"].items()
+            and provider_spec.get("nodeSelector") == {"kubernetes.io/os": "linux"}
+            and provider_spec.get("hostNetwork") is True and not provider_spec.get("affinity")
+            and all(n["metadata"]["labels"].get("kubernetes.io/os") == "linux" for n in nodes)
+            and provider.get("status", {}).get("numberMisscheduled") == 0, "invalid provider kube-proxy coverage")
+    image = containers(provider_spec).get("kube-proxy")
+    require(image and containers(pod_spec) == {"kube-proxy": image, "kube-proxy-bootstrap": image}
+            and [c["name"] for c in pod_spec.get("initContainers", [])] == ["kube-proxy-bootstrap"]
+            and [c["name"] for c in pod_spec["containers"]] == ["kube-proxy"]
+            and "--cluster-cidr=10.244.0.0/23" in pod_spec["containers"][0].get("command", []),
+            "fallback kube-proxy must use provider image and cluster Site CIDR")
+    desired = rollout(provider, {"kube-proxy": image})
+    uid = provider["metadata"]["uid"]
+    pods = [p for p in get("pods", "-n", "kube-system")["items"]
+            if controller(p) == uid or provider_labels.items() <= p["metadata"].get("labels", {}).items()
+            or "kube-proxy" in containers(p["spec"])]
+    require(len(pods) == desired and {p["spec"].get("nodeName") for p in pods} == {n["metadata"]["name"] for n in nodes}
+            and all(controller(p) == uid and ready(p) and provider_labels.items() <= p["metadata"].get("labels", {}).items()
+                    and containers(p["spec"]) == {"kube-proxy": image} for p in pods),
+            "expected one Ready provider kube-proxy pod on every node")
+    return fallback
+
+
 def snapshot(expected):
     nodes = get("nodes")["items"]
     vm = worker(nodes, set(run("kind", "get", "nodes", "--name", "operator-pair").split()))
@@ -421,6 +480,8 @@ def snapshot(expected):
             and {p["spec"].get("nodeName") for p in kindnet} == {CONTROL, KIND_WORKER},
             "kindnet must run only on the two kind nodes")
     objects = get("deployments,daemonsets,statefulsets,replicasets,pods", "-n", SYSTEM)["items"]
+    fallback = check_proxies(nodes, objects)
+    objects = [o for o in objects if o is not fallback]
     workloads, resources = expected
     components = managed(workloads, objects)
     check_resources(resources, objects)

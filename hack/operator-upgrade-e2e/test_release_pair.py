@@ -56,6 +56,85 @@ class QualificationTest(unittest.TestCase):
             with patch.dict(candidate["status"]["nodeInfo"], {field: bad}), self.assertRaises(RuntimeError):
                 pair.worker(self.nodes, self.kinds)
 
+    def test_snapshot_requires_idle_cluster_proxy_and_full_provider_coverage(self):
+        image = "registry.k8s.io/kube-proxy:v1.35.0"
+        app = "unbounded-net-kube-proxy"
+        site = "unbounded-cloud.io/site"
+        key = "net.unbounded-cloud.io/kube-proxy"
+        selector = {"app.kubernetes.io/name": app, site: "cluster"}
+        labels = {**selector, "app.kubernetes.io/component": "kube-proxy"}
+        spec = {"nodeSelector": {site: "cluster", key: "managed"}, "serviceAccountName": app,
+                "hostNetwork": True, "initContainers": [{"name": "kube-proxy-bootstrap", "image": image}],
+                "containers": [{"name": "kube-proxy", "image": image,
+                                "command": ["kube-proxy", "--cluster-cidr=10.244.0.0/23"]}]}
+        generated = {"kind": "DaemonSet", "metadata": {"name": app + "-cluster", "labels": labels,
+                                                      "uid": "generated", "generation": 2},
+                     "spec": {"selector": {"matchLabels": selector},
+                              "template": {"metadata": {"labels": labels}, "spec": spec}},
+                     "status": {"observedGeneration": 2, "desiredNumberScheduled": 0,
+                                "currentNumberScheduled": 0, "numberMisscheduled": 0, "numberReady": 0}}
+        provider_labels = {"k8s-app": "kube-proxy"}
+        provider_spec = {"nodeSelector": {"kubernetes.io/os": "linux"}, "hostNetwork": True,
+                         "containers": [{"name": "kube-proxy", "image": image}]}
+        provider = {"kind": "DaemonSet", "metadata": {"name": "kube-proxy", "generation": 1, "uid": "provider"},
+                    "spec": {"selector": {"matchLabels": provider_labels},
+                             "template": {"metadata": {"labels": provider_labels}, "spec": provider_spec}},
+                    "status": {"observedGeneration": 1, "desiredNumberScheduled": 4, "currentNumberScheduled": 4,
+                               "updatedNumberScheduled": 4, "numberMisscheduled": 0, "numberReady": 4, "numberAvailable": 4}}
+        pods, objects = [], [generated]
+        for n in self.nodes:
+            n["metadata"]["labels"]["kubernetes.io/os"] = "linux"
+            pods.append({"kind": "Pod", "metadata": {"labels": provider_labels,
+                         "ownerReferences": [{"controller": True, "uid": "provider"}]},
+                         "spec": dict(provider_spec, nodeName=n["metadata"]["name"]),
+                         "status": {"conditions": [{"type": "Ready", "status": "True"}]}})
+        kindnet = pods[:2]
+
+        def get(resource, *args):
+            if resource == "nodes":
+                return {"items": self.nodes}
+            if resource == "daemonset/kube-proxy":
+                return provider
+            if resource == "pods":
+                if "app=kindnet" in args:
+                    return {"items": kindnet}
+                if "k8s-app=kube-proxy" in args:
+                    return {"items": [p for p in pods if p["metadata"].get("labels") == provider_labels]}
+                return {"items": pods}
+            self.assertIn("deployments", resource)
+            return {"items": objects}
+
+        with (patch.object(pair, "get", get), patch.object(pair, "run", return_value=" ".join(self.kinds)),
+              patch.object(pair, "check_resources"), patch.object(pair, "check_gateway"),
+              patch.object(pair, "sites", return_value=self.sites)):
+            self.assertEqual(pair.snapshot(({}, {}))[2], {})
+            pods.append(dict(pods[0], metadata={"labels": {}}))
+            with self.assertRaises(RuntimeError):
+                pair.snapshot(({}, {}))
+            pods.pop()
+            for obj, change in ((spec, {"nodeSelector": {site: "cluster"}}),
+                                (generated["spec"], {"selector": {"matchLabels": {site: "gateway"}}}),
+                                (generated["status"], {"desiredNumberScheduled": 1}),
+                                (generated["status"], {"observedGeneration": 1}),
+                                (spec["containers"][0], {"image": "unexpected"}),
+                                (provider["status"], {"numberReady": 3}),
+                                (self.vm["metadata"]["labels"], {key: "managed"}),
+                                (pods[-1]["spec"], {"nodeName": pair.CONTROL}),
+                                (pods[-1]["status"], {"conditions": []}),
+                                (pods[-1]["metadata"], {"ownerReferences": []})):
+                with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(RuntimeError):
+                    pair.snapshot(({}, {}))
+            for extra in (dict(generated, metadata=dict(generated["metadata"], name=app + "-default")),
+                          dict(pods[0], metadata={"labels": labels}),
+                          dict(pods[0], metadata={"ownerReferences": [{"controller": True, "uid": "generated"}]})):
+                objects.append(extra)
+                with self.assertRaises(RuntimeError):
+                    pair.snapshot(({}, {}))
+                objects.pop()
+            objects.clear()
+            with self.assertRaises(RuntimeError):
+                pair.snapshot(({}, {}))
+
     def test_unknown_release_workloads_require_explicit_classification(self):
         excluded = {"kind": "CronJob", "metadata": {"name": "inventory-inspector"}}
         self.assertEqual(pair.inventory([excluded], [], set()), {})

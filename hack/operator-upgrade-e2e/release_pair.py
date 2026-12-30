@@ -134,8 +134,13 @@ def sites():
     result = {}
     for name in ("cluster", "default"):
         site = get(f"sites.unbounded-cloud.io/{name}")
+        spec = site["spec"]
         require(not site["metadata"].get("deletionTimestamp")
-                and site["spec"].get("manageCniPlugin") is False, f"invalid {name} Site")
+                and spec.get("manageCniPlugin") is (name == "default"), f"invalid {name} Site")
+        if name == "default":
+            rules = spec.get("podCidrAssignments") or []
+            require(len(rules) == 1 and rules[0].get("assignmentEnabled") is False,
+                    "Kubernetes must remain the sole VM Pod CIDR allocator")
         result[name] = site["metadata"]["uid"]
     return result
 
@@ -143,6 +148,10 @@ def sites():
 def snapshot(version):
     nodes = get("nodes")["items"]
     vm = worker(nodes, set(run("kind", "get", "nodes", "--name", "operator-pair").split()))
+    kindnet = get("pods", "-n", "kube-system", "-l", "app=kindnet")["items"]
+    require(len(kindnet) == 2 and all(ready(p) for p in kindnet)
+            and {p["spec"].get("nodeName") for p in kindnet} == {CONTROL, KIND_WORKER},
+            "kindnet must run only on the two kind nodes")
     for name in ("unbounded-operator", "unbounded-net-controller"):
         rollout(get("deployment/" + name, "-n", SYSTEM), version)
     ds = get("daemonset/unbounded-net-node", "-n", SYSTEM)
@@ -270,6 +279,11 @@ def install(cli, config):
     require(set(nodes) == {CONTROL, KIND_WORKER}, "expected fresh two-node kind cluster")
     check_node(nodes[CONTROL], "cluster", CONTROL_IP, CONTROL_POOL)
     check_node(nodes[KIND_WORKER], "cluster", KIND_IP, KIND_POOL)
+    # Restrict kindnet before VM registration so it never writes a CNI config there.
+    kubectl("label", "nodes", CONTROL, KIND_WORKER, "pair-kindnet=true", "--overwrite")
+    kubectl("patch", "daemonset/kindnet", "-n", "kube-system", "--type=merge", "-p",
+            json.dumps({"spec": {"template": {"spec": {"nodeSelector": {"pair-kindnet": "true"}}}}}))
+    kubectl("rollout", "status", "daemonset/kindnet", "-n", "kube-system", "--timeout=120s", timeout=130)
     kubectl("label", "node", CONTROL, GATEWAY + "=true", "--overwrite")
     # The source CLI permits one available operator replica until the VM joins.
     run(cli, "install", "--kubeconfig", config, timeout=600)
@@ -278,6 +292,11 @@ def install(cli, config):
         "--cluster-node-cidr", "192.168.100.0/29", "--node-cidr", VM_IP + "/32",
         "--cluster-pod-cidr", "10.244.0.0/23", "--pod-cidr", VM_POOL,
         "--manage-cni-plugin=false", timeout=180)
+    # The CLI sets both Sites alike. Only the VM needs Unbounded CNI, not a second IPAM allocator.
+    kubectl("patch", "sites.unbounded-cloud.io/default", "--type=json", "-p", json.dumps([
+        {"op": "add", "path": "/spec/podCidrAssignments/0/assignmentEnabled", "value": False},
+        {"op": "replace", "path": "/spec/manageCniPlugin", "value": True},
+    ]))
     # Both Sites are on-link. Keep their node addresses out of the overlay
     # without creating a direct Pod mesh that bypasses the gateway.
     kubectl("create", "-f", "-", stdin=json.dumps({

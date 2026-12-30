@@ -49,11 +49,27 @@ class QualificationTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pair.worker(self.nodes, self.kinds)
 
+    def test_split_cni_rejects_kindnet_on_vm_and_competing_cidr_assignment(self):
+        cluster = {"metadata": {"uid": "a"}, "spec": {"manageCniPlugin": False}}
+        remote = {"metadata": {"uid": "b"}, "spec": {"manageCniPlugin": True,
+                  "podCidrAssignments": [{"assignmentEnabled": False}]}}
+        for cni, allocation in [(True, False), (False, False), (True, True)]:
+            remote["spec"]["manageCniPlugin"] = cni
+            remote["spec"]["podCidrAssignments"][0]["assignmentEnabled"] = allocation
+            with patch.object(pair, "get", side_effect=[cluster, remote]):
+                if cni and not allocation:
+                    self.assertEqual(pair.sites(), {"cluster": "a", "default": "b"})
+                else:
+                    with self.assertRaises(RuntimeError):
+                        pair.sites()
+
     def test_install_uses_private_bridge_gateway_without_external_ip_or_replacing_kindnet(self):
         with (patch.object(pair, "get", return_value={"items": [self.extra, self.cp]}),
               patch.object(pair, "sites"), patch.object(pair, "run") as run):
             pair.install("cli", "config")
         commands = [call.args for call in run.call_args_list]
+        self.assertTrue(any("daemonset/kindnet" in cmd and "patch" in cmd for cmd in commands))
+        self.assertTrue(any("sites.unbounded-cloud.io/default" in cmd and "patch" in cmd for cmd in commands))
         init = next(cmd for cmd in commands if cmd[:3] == ("cli", "site", "init"))
         self.assertIn("--manage-cni-plugin=false", init)
         self.assertEqual(init[init.index("--cluster-pod-cidr") + 1], "10.244.0.0/23")

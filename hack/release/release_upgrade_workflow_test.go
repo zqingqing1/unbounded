@@ -118,6 +118,86 @@ func TestReleaseRequiresCompatibilityEvenWithoutSoak(t *testing.T) {
 	}
 }
 
+func TestCompatibilityDocsOnlyAfterPublication(t *testing.T) {
+	t.Parallel()
+
+	var wf struct {
+		Jobs        map[string]workflowJob `yaml:"jobs"`
+		Permissions map[string]string      `yaml:"permissions"`
+	}
+	data, err := os.ReadFile("../../.github/workflows/release-upgrade.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(data, &wf); err != nil {
+		t.Fatal(err)
+	}
+
+	job := wf.Jobs["compatibility-docs"]
+	if fmt.Sprint(job.Needs) != "[resolve verify compatibility publish publish-forced]" ||
+		fmt.Sprint(job.Permissions) != "map[contents:write pull-requests:write]" {
+		t.Error("missing isolated post-publication job")
+	}
+	for _, guard := range []string{
+		"!cancelled()", "github.repository == 'Azure/unbounded'", "github.ref == 'refs/heads/main'",
+		"needs.verify.outputs.mode == 'draft'", "needs.compatibility.result == 'success'",
+		"(needs.publish.result == 'success' || needs.publish-forced.result == 'success')",
+	} {
+		if !strings.Contains(job.If, guard) {
+			t.Errorf("missing docs guard %q", guard)
+		}
+	}
+	if strings.Contains(job.If, "run_attempt") || strings.Contains(job.If, "latest") {
+		t.Error("docs must allow independent retry and non-latest releases")
+	}
+
+	var checkout, download, propose bool
+	for _, step := range job.Steps {
+		switch {
+		case strings.HasPrefix(step.Uses, "actions/checkout@"):
+			checkout = step.With["ref"] == "refs/heads/main" && step.With["persist-credentials"] == "false"
+		case strings.HasPrefix(step.Uses, "actions/download-artifact@"):
+			download = step.With["name"] == "${{ needs.compatibility.outputs.evidence }}"
+		case strings.Contains(step.Run, "compatibility_docs.py"):
+			propose = checkout && download && strings.Contains(step.Run, "--propose")
+		case strings.Contains(step.Run, "gh release"):
+			t.Error("docs retry must not republish")
+		}
+	}
+	if !propose {
+		t.Error("proposal must use trusted main and the original gate artifact")
+	}
+
+	data, err = os.ReadFile("../../.github/workflows/operator-release-pair.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf.Jobs = nil
+	if err := yaml.Unmarshal(data, &wf); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(wf.Permissions) != "map[actions:read contents:read]" {
+		t.Error("rehearsal must be read-only")
+	}
+	preview := false
+	for name, task := range wf.Jobs {
+		if strings.Contains(fmt.Sprint(task.Permissions), "write") {
+			t.Errorf("write permission in %s", name)
+		}
+		for _, step := range task.Steps {
+			if strings.Contains(step.Run, "compatibility_docs.py") {
+				preview = name == "aggregate" && strings.Contains(step.Run, "GITHUB_STEP_SUMMARY")
+				if strings.Contains(step.Run, "--propose") {
+					t.Error("rehearsal must never propose docs")
+				}
+			}
+		}
+	}
+	if !preview {
+		t.Error("missing compatibility summary preview")
+	}
+}
+
 func TestReleaseUpgradeDeploysLatestDocs(t *testing.T) {
 	t.Parallel()
 

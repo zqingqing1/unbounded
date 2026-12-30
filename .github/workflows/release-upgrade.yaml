@@ -1279,6 +1279,50 @@ jobs:
             echo "- Artifact signatures and BOM: verified"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Retry this job alone with the successful gate's original artifact and digest.
+  compatibility-docs:
+    needs: [resolve, verify, compatibility, publish, publish-forced]
+    if: >
+      !cancelled() &&
+      github.repository == 'Azure/unbounded' &&
+      github.ref == 'refs/heads/main' &&
+      needs.resolve.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'draft' &&
+      needs.compatibility.result == 'success' &&
+      needs.compatibility.outputs.digest != '' &&
+      needs.compatibility.outputs.evidence != '' &&
+      (needs.publish.result == 'success' || needs.publish-forced.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: compatibility-docs-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.compatibility.outputs.evidence }}
+          path: ${{ runner.temp }}/qualified
+      - name: Propose verified compatibility record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          FROM_MAIN: ${{ needs.resolve.outputs.from_main }}
+          FORCED: ${{ needs.publish-forced.result == 'success' }}
+          DIGEST: ${{ needs.compatibility.outputs.digest }}
+        run: |
+          python3 hack/operator-upgrade-e2e/compatibility_docs.py "$RUNNER_TEMP/qualified/compatibility.json" --propose
+      - if: failure()
+        run: echo "::error::Release already published. Fix docs access or generation and rerun only compatibility-docs."
+
   # Build docs from the release tag after publishing the latest release.
   docs:
     needs: [resolve, publish, publish-forced]

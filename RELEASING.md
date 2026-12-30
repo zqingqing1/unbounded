@@ -18,7 +18,7 @@ and the [break-glass paths](#break-glass).
 |---|---|---|---|
 | 1. Prepare | `release-prepare.yaml` | manual dispatch | pushes a `vX.Y.Z` tag, nothing else |
 | 2. Build | `release.yaml` | the tag push | builds, signs, attests, creates a **draft** release |
-| 3. Soak and publish | `release-upgrade.yaml` | automatic, on phase 2 completing | deploys to `unbounded-stable`, smokes it, flips the draft to published |
+| 3. Qualify and publish | `release-upgrade.yaml` | automatic, on phase 2 completing | tests direct upgrades, soaks main builds, publishes, then proposes a compatibility record |
 
 The split exists so phase 2 runs in the tag's context. Keyless cosign signatures
 carry the identity `release.yaml@refs/tags/vX.Y.Z`, and phase 3 verifies exactly
@@ -405,11 +405,53 @@ tried here yet, and it only applies to tags whose `release.yaml` has the
 variable. Images that are never scanned, such as the host images and
 racer-vllm, are marked `trivy: false` in the `component-images` matrix.
 
+### Direct upgrade qualification
+
+Every draft, including `rc.N`, maintenance and forced releases, must pass
+direct upgrades from the two previous published stable versions below its
+numeric core. A nonzero patch uses only its own major.minor line. One source
+on that line is allowed and recorded as an exception; zero blocks publication.
+Minor and major releases require both sources.
+
+The gate verifies signed release inputs before deployment and tests the
+standard deployment on Linux amd64 with each reviewed Kubernetes image
+(initially v1.35.0). Each path must pass at source, after managed rollout,
+after the worker agent upgrade and after the gateway agent upgrade. This
+tests recovery, not uninterrupted service, other profiles or rollback.
+Missing results, failed trials or changed inputs block even forced publication.
+Keep the draft, fix the cause and **rerun all jobs** in the release upgrade
+run to qualify a fresh matrix. Do not mix attempts. Manually deploying an
+already published release verifies its artifacts but neither republishes it
+nor generates another record.
+
+To rehearse on a personal fork, dispatch **Operator release compatibility**
+on its main branch. Check the run SHA, both paths to published `v0.32.0`,
+four checkpoints per path and the aggregate summary preview. This read-only
+run cannot publish or open a PR. Before enabling upstream, separately confirm
+draft artifact access and permission for Actions to create pull requests.
+
+### Compatibility records
+
+After publication on the upstream main workflow, `compatibility-docs`
+proposes the verified results for review against `main`. Forced releases
+identify the soak and smoke exception; release branch records note skipped
+checks. Review the linked jobs before merging. The merged page is visible
+in Git immediately, but Pages builds from the latest release **tag**. It
+will not include the update until a later latest release contains it.
+
+If this job fails, **the release has already shipped**. Fix the reported
+error (including branch rules or Actions PR permissions), then rerun only
+`compatibility-docs` from the original run in Actions. It checks the original
+artifact and digest, regenerates the reserved `docs/compatibility-<tag>`
+branch from main and reuses its open PR. Do not edit that branch by hand.
+If evidence expires (90-day retention requested), stop and recover verified
+evidence for manual review; never republish or infer a pass.
+
 ### Soaking and publishing
 
-`release-upgrade.yaml` starts automatically when the build finishes. A release
-cut from a [release branch](#release-branches-do-not-soak) skips straight past
-the cluster work and publishes. Otherwise it:
+`release-upgrade.yaml` starts automatically when the build finishes. After
+direct upgrade qualification, a [release branch](#release-branches-do-not-soak)
+skips the soak cluster work and publishes. Otherwise it:
 
 1. downloads the draft release's artifacts,
 2. verifies their signatures and the BOM against the tag's cosign identity,
@@ -783,6 +825,7 @@ gh workflow run release-upgrade.yaml --repo Azure/unbounded \
   stays visible long after the CI logs expire.
 - Artifact signatures and the release BOM are **still verified**. Forcing means
   "we accept an unsoaked release", never "we accept an unverified one".
+  The full direct upgrade gate is still required.
 - The deploy and smoke jobs still run, so their diagnostics are preserved.
 - The forced path uses the `unbounded-reviewers` environment, so it can be
   gated on reviewer approval independently of normal releases.

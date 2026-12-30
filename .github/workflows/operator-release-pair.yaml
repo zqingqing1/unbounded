@@ -397,6 +397,10 @@ jobs:
           echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
           echo "evidence=compatibility-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           jq -r '.results[] | "\(.source) -> \(.target) on \(.kubernetes): \(.job_url)"' compatibility.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Preview compatibility page (rehearsal only)
+        if: inputs.target == ''
+        run: |
+          python3 hack/operator-upgrade-e2e/compatibility_docs.py compatibility.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ steps.check.outputs.evidence }}

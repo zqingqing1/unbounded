@@ -1,0 +1,73 @@
+name: Fork draft compatibility rehearsal
+on:
+  push:
+    branches: [rehearsal/draft-52846813776]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stage:
+    if: github.repository == 'zqingqing1/unbounded'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Read unpublished fork asset and check immutable replay inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '
+            .[] | select(.tag_name=="rehearsal-52846813776" and .draft and
+            .target_commitish=="feee38ec51b48ae72ef9c9ac77c62a22b50be859") |
+            .assets[] | select(.name=="verified-52846813776.zip") | .id')
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset" -H 'Accept: application/octet-stream' > bundle.zip
+          unset GH_TOKEN
+          echo '59aba6798c0832d482ac015bd9661bf8057aeef4c508fdc8c2d6a9180195bd90  bundle.zip' | sha256sum -c -
+          unzip -q bundle.zip -d verified
+          echo '7c6f45d52445d632bec6fca52c16a2c4b9d201c8d0f55a6c63075856dbd9f52c  verified/plan.json' | sha256sum -c -
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified
+          compression-level: 0
+          retention-days: 1
+  compatibility:
+    needs: stage
+    uses: ./.github/workflows/operator-release-pair.yaml
+    with:
+      target: v0.32.0
+      digest: 7c6f45d52445d632bec6fca52c16a2c4b9d201c8d0f55a6c63075856dbd9f52c
+  check:
+    needs: compatibility
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ needs.compatibility.outputs.evidence }}
+      - name: Reject incomplete evidence and verify registry bindings
+        env:
+          DIGEST: ${{ needs.compatibility.outputs.digest }}
+          PYTHONPATH: hack/operator-upgrade-e2e
+        run: |
+          set -euo pipefail
+          echo "$DIGEST  compatibility.json" | sha256sum -c -
+          python3 - <<'PY'
+          import json
+          import compatibility as c
+          from pathlib import Path
+          evidence = json.loads(Path("compatibility.json").read_text())
+          plan = evidence["plan"]
+          try:
+              c.aggregate(plan, evidence["results"][:-1])
+          except ValueError as exc:
+              assert str(exc) == "incomplete matrix"
+          else:
+              raise SystemExit("missing trial accepted")
+          c.check_image_tags(plan["releases"][plan["target"]]["images"])
+          PY
+          python3 hack/operator-upgrade-e2e/compatibility_docs.py compatibility.json >> "$GITHUB_STEP_SUMMARY"

@@ -16,14 +16,57 @@ from release_pair import STANDARD
 
 PAGE = Path("docs/content/reference/compatibility.md")
 HEADER = """---
-title: "Upgrade compatibility"
+title: "Unbounded compatibility matrix"
 description: "Direct upgrades tested on the standard Unbounded deployment."
 ---
 
-Each row records a healthy checkpoint on Linux amd64, not uninterrupted
-availability or support for other versions, profiles, or rollback. The operator
-reconciles managed workloads before the worker and then the gateway agent upgrade.
+These component combinations passed all upgrade checkpoints on Linux amd64.
+Agent covers both worker and gateway. Select a Kubernetes version in the upgrade
+paths table to see the test job. Results do not guarantee uninterrupted service
+or support for untested versions, profiles or rollback.
 """
+COMPONENTS = ("unbounded-operator", "machina-controller", "unbounded-net-controller",
+              "unbounded-net-node", "gantry", "token-refresher")
+SECTION = re.compile(r"<!-- compatibility (\S+) -->\n(.*?)\n<!-- /compatibility \1 -->", re.S)
+
+
+def component_version(containers):
+    versions = {}
+    for name, image in sorted(containers.items()):
+        ref = image["reference"]
+        path, _, digest = ref.partition("@")
+        tag = path.rsplit("/", 1)[-1].partition(":")[2]
+        versions[name] = tag or digest or ref
+    if len(set(versions.values())) == 1:
+        return next(iter(versions.values()))
+    return "<br>".join(f"{name}: {version}" for name, version in versions.items())
+
+
+def update_history(existing, tag, body):
+    matches = list(SECTION.finditer(existing))
+    records = {m[1]: m[2] for m in matches}
+    if (len(matches) != len(records) or len(matches) != existing.count("<!-- compatibility ")
+            or len(matches) != existing.count("<!-- /compatibility ")):
+        raise ValueError("ambiguous compatibility section")
+    records[tag] = body
+    latest = max((t for t in records if c.FINAL.fullmatch(t)), key=c.version, default=None)
+
+    def order(t):
+        return t == latest, c.version(t), int(t.partition("-rc.")[2] or 0)
+
+    sections = []
+    for t in sorted(records, key=order, reverse=True):
+        content = records[t]
+        wrapper = f"<details>\n<summary>{t}</summary>\n\n"
+        if t != latest and not content.startswith(wrapper):
+            content = f"{wrapper}{content}\n\n</details>"
+        sections.append(f"<!-- compatibility {t} -->\n{content}\n<!-- /compatibility {t} -->")
+    # Replace only generated blocks, leaving hand-written notes untouched.
+    blocks = iter(sections)
+    page = SECTION.sub(lambda _: next(blocks), existing or HEADER)
+    if len(sections) > len(matches):
+        page = page.rstrip() + "\n\n" + next(blocks) + "\n"
+    return page
 
 
 def images(components, operator):
@@ -53,31 +96,44 @@ def render(existing: str, evidence: dict, forced: bool, *, maintenance=False) ->
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("malformed compatibility evidence") from exc
 
-    start = f"<!-- compatibility {tag} -->"
-    end = f"<!-- /compatibility {tag} -->"
-    lines = [start, f"## [{tag}](https://github.com/{c.REPO}/releases/tag/{tag})", ""]
+    lines = [f"## [{tag}](https://github.com/{c.REPO}/releases/tag/{tag})", ""]
     if forced:
         lines.extend(["**Forced publication:** a green soak and smoke suite were not required.", ""])
     if maintenance:
         lines.extend(["Release branch: soak and smoke tests were skipped.", ""])
     if plan["missing_second_baseline"]:
         lines.extend(["No second baseline was available on this patch line.", ""])
-    lines.extend(["| Kubernetes | Direct upgrade | Checkpoint | Operator | Managed components | Worker / gateway agent | Evidence |",
+    results = sorted(evidence["results"], key=lambda r: c.version(r["kubernetes"]), reverse=True)
+    lines.extend(["### Component compatibility", "",
+                  "| Kubernetes | Operator | Machina | Net Controller | Net Node | Gantry | Token Refresher | Agent |",
+                  "|---|---|---|---|---|---|---|---|"])
+    combinations = {}
+    paths = {}
+    for row in results:
+        patch = row["kubernetes"]
+        final = row["checkpoints"][-1]
+        versions = [component_version(final["components"][name]) for name in COMPONENTS]
+        versions.append(final["agents"]["worker"]["version"])
+        combinations.setdefault((patch, *versions), None)
+        paths.setdefault(row["source"], []).append(f"[{patch}]({row['job_url']})")
+    for combination in combinations:
+        lines.append("| " + " | ".join(combination) + " |")
+
+    lines.extend(["", "### Verified upgrade paths", "",
+                  "| From | To | Tested Kubernetes versions (job links) |", "|---|---|---|"])
+    for source, jobs in paths.items():
+        lines.append(f"| {source} | {tag} | {', '.join(jobs)} |")
+
+    lines.extend(["", "<details>", "<summary>Component versions and upgrade checkpoints</summary>", "",
+                  "| Kubernetes | Direct upgrade | Checkpoint | Operator | Managed components | Worker / gateway agent | Evidence |",
                   "|---|---|---|---|---|---|---|"])
-    for row in sorted(evidence["results"], key=lambda r: c.version(r["kubernetes"])):
+    for row in results:
         for check in row["checkpoints"]:
             agents, components = check["agents"], check["components"]
             lines.append(f"| {row['kubernetes']} | {row['source']} → {tag} | {check['phase']} | "
                          f"{images(components, True)} | {images(components, False)} | "
                          f"{agents['worker']['version']} / {agents['gateway']['version']} | [job]({row['job_url']}) |")
-    section = "\n".join([*lines, "", end])
-    if start not in existing and end not in existing:
-        return (existing or HEADER).rstrip() + "\n\n" + section + "\n"
-    before, _, rest = existing.partition(start)
-    body, found, after = rest.partition(end)
-    if not found or existing.count(start) != 1 or existing.count(end) != 1 or "<!-- compatibility " in body:
-        raise ValueError("ambiguous compatibility section")
-    return before + section + after
+    return update_history(existing, tag, "\n".join([*lines, "", "</details>"]))
 
 
 def run(*args):

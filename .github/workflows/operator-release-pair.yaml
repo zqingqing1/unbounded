@@ -1,4 +1,4 @@
-name: Operator release compatibility
+name: Release compatibility
 
 on:
   workflow_dispatch:

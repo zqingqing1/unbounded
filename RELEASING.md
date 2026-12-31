@@ -436,11 +436,12 @@ Verify the tag and digest against the pinned kind release. Update both
 together when refreshing a patch. Keep existing minors until an explicit
 retirement decision. Do not rewrite historical compatibility records.
 
-To rehearse on a personal fork, dispatch **Operator release compatibility**
+To rehearse on a personal fork, dispatch **Release compatibility**
 on its main branch. Check the run SHA and both paths to published `v0.32.0`
 on every Kubernetes patch. With v1.35.8, v1.36.4 and v1.37.0, expect six
-trial jobs and 24 preview rows grouped by patch. Check that each path's
-four checkpoints link to the corresponding job. This read-only
+trial jobs, three component combinations and two source rows with six
+Kubernetes job links. Expand the details to see all 24 checkpoints.
+Check that each link matches its four checkpoints. This read-only
 run cannot publish or open a PR. Before enabling upstream, separately confirm
 draft artifact access and permission for Actions to create pull requests.
 

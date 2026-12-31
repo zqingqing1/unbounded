@@ -53,11 +53,25 @@ class CompatibilityDocsTest(unittest.TestCase):
         self.assertEqual(docs.render(page, e, False), page)
         jobs = {(r["kubernetes"], r["source"]): r["job_url"] for r in e["results"]}
         patches = sorted({k for k, _ in jobs}, key=c.version)
-        rows = [line.strip("| ").split(" | ") for line in page.splitlines() if line.startswith("| v")]
+        summary, _, details = page.partition("<details>")
+        self.assertTrue(details.startswith("\n<summary>"))
+        self.assertIn("</summary>\n\n| Kubernetes", details)
+        self.assertIn("\n\n</details>\n", details)
+        matrix, paths = summary.split("### Verified upgrade paths")
+        self.assertEqual(
+            [line for line in matrix.splitlines() if line.startswith("| v")],
+            [f"| {k} | v0.32.0 | v0.32.0 | v0.32.0 | v0.32.0 | 3.7.2 | v0.32.0 | v0.32.0 |"
+             for k in reversed(patches)],
+        )
+        self.assertNotIn("example/", summary)
+        for source in ("v0.31.0", "v0.30.0"):
+            links = ", ".join(f"[{k}]({jobs[k, source]})" for k in reversed(patches))
+            self.assertIn(f"| {source} | v0.32.0 | {links} |", paths)
+        rows = [line.strip("| ").split(" | ") for line in details.splitlines() if line.startswith("| v")]
         self.assertEqual(
             [(row[0], row[1], row[2], row[-1]) for row in rows],
             [(k, f"{source} → v0.32.0", phase, f"[job]({jobs[k, source]})")
-             for k in patches for source in ("v0.31.0", "v0.30.0")
+             for k in reversed(patches) for source in ("v0.31.0", "v0.30.0")
              for phase in ("source", "managed", "worker", "complete")],
         )
         self.assertIn("example/gantry:3.7.2", page)
@@ -72,8 +86,21 @@ class CompatibilityDocsTest(unittest.TestCase):
         self.assertIn("v0.32.1-rc.1", forced)
         self.assertIn("Custom note", forced)
         self.assertTrue(forced.endswith(history[len(page):] + "\nCustom note\n"))
-        for k in patches:
-            self.assertEqual(forced.count(f"| {k} |"), 12)
+        self.assertEqual(forced.count("<details>"), 3)
+        self.assertLess(forced.index("Forced publication"), forced.index("<details>"))
+
+    def test_latest_stable_stays_visible_after_old_patch_or_rc_retry(self):
+        page = docs.render("", fixture(), False)
+        latest = fixture("v0.32.1")
+        page = docs.render(page, latest, False)
+        page = docs.render(page, fixture("v0.32.2-rc.1"), False)
+        self.assertIn("## [v0.32.1]", page.partition("<details>")[0])
+        for tag in ("v0.32.0", "v0.32.2-rc.1"):
+            self.assertIn(f"<details>\n<summary>{tag}</summary>", page)
+        self.assertEqual(docs.render(page, fixture(), False), page)
+        self.assertEqual(docs.render(page, latest, False), page)
+        with self.assertRaises(ValueError):
+            docs.render(page + page, latest, False)
 
     def test_rejects_invalid_evidence(self):
         for change in (lambda e: e.update(schema_version=2), lambda e: e.update(plan_digest="stale"),

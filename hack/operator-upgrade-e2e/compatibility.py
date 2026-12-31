@@ -42,7 +42,13 @@ def sources(target: str, releases: list[dict]) -> list[str]:
                 (not candidate[2] or version(tag)[:2] == candidate[:2])]
     if not eligible or (not candidate[2] and len(eligible) < 2):
         raise ValueError(f"insufficient stable baselines for {target}")
-    return sorted(eligible, key=version, reverse=True)[:2]
+    selected = sorted(eligible, key=version, reverse=True)[:2]
+    if candidate[2]:
+        previous = [tag for tag in tags if version(tag)[0] == candidate[0]
+                    and version(tag)[1] < candidate[1]]
+        if previous:
+            selected.append(max(previous, key=version))
+    return selected
 
 
 def plan(target: str, releases: list[dict], platforms: list[dict]) -> dict:

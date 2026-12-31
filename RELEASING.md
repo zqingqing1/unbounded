@@ -413,10 +413,12 @@ release tag as the input. This workflow ref restriction does not apply to
 redeploying a published tag.
 
 Every draft, including `rc.N`, maintenance and forced releases, must pass
-direct upgrades from the two previous published stable versions below its
-numeric core. A nonzero patch uses only its own major.minor line. One source
-on that line is allowed and recorded as an exception; zero blocks publication.
-Minor and major releases require both sources.
+direct upgrades from published stable versions below its numeric core.
+Minor and major releases require the two most recent stable versions.
+A nonzero patch requires the two latest earlier releases on its own
+major.minor line (one is enough if only one exists; zero blocks publication).
+It also requires the latest stable release from the nearest earlier minor
+in the same major, if available. Drafts and prereleases never count as sources.
 
 The gate verifies signed release inputs before deployment and tests the
 standard deployment on Linux amd64 with each reviewed Kubernetes image.

@@ -103,7 +103,7 @@ class CompatibilityTest(unittest.TestCase):
         candidate = dict(tag_name=target, draft=True, prerelease=True)
         releases.append(candidate)
         self.assertEqual(c.sources(target, releases), ["v0.10.0", "v0.9.0"])
-        self.assertEqual(c.sources("v0.11.1-rc.1", releases), ["v0.11.0"])
+        self.assertEqual(c.sources("v0.11.1-rc.1", releases), ["v0.11.0", "v0.10.0"])
         self.assertEqual(c.select_release(releases, target, sha, sha), candidate)
         with self.assertRaises(ValueError):
             c.select_release(releases, target, sha, "b" * 40)
@@ -146,11 +146,11 @@ class CompatibilityTest(unittest.TestCase):
     def test_patch_and_platform_matrix(self):
         releases = finals("v0.10.0", "v0.11.0")
         platforms = json.loads(Path(__file__).with_name("platforms.json").read_text())
-        self.assertEqual(c.sources("v0.11.1", releases), ["v0.11.0"])
+        self.assertEqual(c.sources("v0.11.1", releases), ["v0.11.0", "v0.10.0"])
         result = c.plan("v0.11.1", releases, platforms)
-        self.assertTrue(result["missing_second_baseline"])
+        self.assertFalse(result["missing_second_baseline"])
         self.assertEqual(result["include"], [
-            dict(source="v0.11.0", target="v0.11.1", **p) for p in platforms])
+            dict(source=s, target="v0.11.1", **p) for s in ("v0.11.0", "v0.10.0") for p in platforms])
         for invalid in ([], platforms * 2, [dict(platforms[0], node_image="kindest/node:latest")],
                         [dict(platforms[0], kubernetes="v1.34.0")]):
             with self.assertRaises(ValueError):
@@ -170,7 +170,14 @@ class CompatibilityTest(unittest.TestCase):
                 self.assertFalse(result["missing_second_baseline"])
                 self.assertEqual(result["include"], [
                     dict(source=s, target="v0.11.3", **p)
-                    for s in ("v0.11.2", "v0.11.1") for p in pins])
+                    for s in ("v0.11.2", "v0.11.1", "v0.10.8") for p in pins])
+
+    def test_patch_uses_latest_published_minor_without_crossing_major(self):
+        releases = finals("v0.99.0", "v1.30.9", "v1.30.10", "v1.32.0", "v1.33.0")
+        releases.extend([dict(finals("v1.31.0")[0], draft=True),
+                         dict(finals("v1.31.1")[0], prerelease=True)])
+        self.assertEqual(c.sources("v1.32.1", releases), ["v1.32.0", "v1.30.10"])
+        self.assertEqual(c.sources("v1.30.11", releases), ["v1.30.10", "v1.30.9"])
 
     def test_insufficient_or_invalid(self):
         for target in ("v0.11.1", "v0.11.0", "v0.11.0-rc.1", "v0.011.0"):

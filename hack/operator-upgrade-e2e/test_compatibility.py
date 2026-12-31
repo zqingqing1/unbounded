@@ -148,7 +148,7 @@ class CompatibilityTest(unittest.TestCase):
         platforms = json.loads(Path(__file__).with_name("platforms.json").read_text())
         self.assertEqual(c.sources("v0.11.1", releases), ["v0.11.0", "v0.10.0"])
         result = c.plan("v0.11.1", releases, platforms)
-        self.assertFalse(result["missing_second_baseline"])
+        self.assertTrue(result["missing_second_baseline"])
         self.assertEqual(result["include"], [
             dict(source=s, target="v0.11.1", **p) for s in ("v0.11.0", "v0.10.0") for p in platforms])
         for invalid in ([], platforms * 2, [dict(platforms[0], node_image="kindest/node:latest")],
@@ -253,6 +253,7 @@ class CompatibilityTest(unittest.TestCase):
                 patch.object(c, "asset_list", return_value=assets), \
                 patch.object(c, "download", side_effect=download), \
                 patch.object(c, "verify") as verifier, \
+                patch.object(c.subprocess, "check_output", return_value=image["digest"]) as inspect, \
                 patch.object(pair, "release_inventory", return_value=({"gantry": ("Deployment", {"main": image})}, {})):
             root = Path(tmp) / "staged"
             verifier.side_effect = ValueError("signature rejected")
@@ -271,6 +272,10 @@ class CompatibilityTest(unittest.TestCase):
             self.assertIn("v0.11.0", result["releases"])
 
             c.revalidate(result, "v0.11.1", sha)
+            inspect.return_value = "sha256:" + "2" * 64
+            with self.assertRaisesRegex(ValueError, "image tag changed"):
+                c.revalidate(result, "v0.11.1", sha)
+            inspect.return_value = image["digest"]
             c.revalidate(result, "v0.11.1", sha, root / "v0.11.1")
             (root / "v0.11.1" / c.CLI).write_bytes(b"stale")
             with self.assertRaisesRegex(ValueError, "digest mismatch"):

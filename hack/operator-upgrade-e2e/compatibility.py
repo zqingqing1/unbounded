@@ -66,7 +66,8 @@ def plan(target: str, releases: list[dict], platforms: list[dict]) -> dict:
     if not seen:
         raise ValueError("no reviewed platforms")
     return {"schema_version": 1, "sources": selected, "target": target,
-            "missing_second_baseline": len(selected) == 1,
+            "missing_second_baseline": len(selected) == 1 or (
+                bool(version(target)[2]) and version(selected[1])[:2] != version(target)[:2]),
             "include": [dict(source=s, target=target, **p) for s in selected for p in platforms]}
 
 
@@ -210,6 +211,16 @@ def stage(root, target, draft_sha=None):
     return sha256(path)
 
 
+def check_image_tags(images):
+    for image in images:
+        ref = image["reference"]
+        digest = subprocess.check_output(
+            ["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref],
+            text=True, timeout=60).strip()
+        if digest != image["digest"]:
+            raise ValueError(f"image tag changed: {ref}")
+
+
 def revalidate(plan, target, draft_sha, dist=None):
     releases = release_list()
     current = resolve(target, releases)
@@ -228,6 +239,7 @@ def revalidate(plan, target, draft_sha, dist=None):
         for name, expected in plan["releases"][target]["assets"].items():
             if name != AGENT:
                 check_digest(dist / name, expected)
+    check_image_tags(plan["releases"][target]["images"])
 
 
 def validate_checkpoint(check, index, plan, row):
